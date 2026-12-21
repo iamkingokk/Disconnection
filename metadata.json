@@ -1,0 +1,6 @@
+{
+  "name": "FiberFlow Portal",
+  "description": "ISP Operations Portal with Google Sheets Apps Script sync for Jan-Dec Product Collection, Expired & Lock Phone Call Desk, Analytics Dashboard, Role Permissions, and Real-time Notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
