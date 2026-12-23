@@ -78,12 +78,14 @@ import {
   logoutAuthSession,
 } from './services/authApi';
 import {
+  DirtySyncFlags,
   fetchServerGasConfig,
   initializeMonthlySheets,
   pullAllRecordsFromSheet,
   syncAllRecordsToSheet,
   syncCallLogToSheet,
   syncCategoriesToSheet,
+  syncDirtyTabsToSheet,
   syncPhoneCallRecordToSheet,
   syncProductRecordToSheet,
   syncTaskRecordToSheet,
@@ -509,11 +511,111 @@ export default function App() {
   const [dismissedRecoveryAlertIds, setDismissedRecoveryAlertIds] = useState<string[]>([]);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [serverEnvGasUrl, setServerEnvGasUrl] = useState<string>('');
+  const [hasPendingAutoSync, setHasPendingAutoSync] = useState(false);
   const pushedReminderKeysRef = useRef<Set<string>>(new Set());
   const pushedTaskMsgKeysRef = useRef<Set<string>>(new Set());
   const usersRef = useRef<UserAccount[]>(state.users);
   usersRef.current = state.users;
   const initialConnsRef = useRef<AppsScriptConnection[]>(state.connections);
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
+  const serverEnvGasUrlRef = useRef(serverEnvGasUrl);
+  serverEnvGasUrlRef.current = serverEnvGasUrl;
+  const syncInFlightRef = useRef(false);
+  const skipDirtyRef = useRef(false);
+  const mountedDirtyInitRef = useRef(false);
+  const dirtySyncRef = useRef<DirtySyncFlags>({
+    products: false,
+    phoneCalls: false,
+    tasks: false,
+    callLogs: false,
+    usersRoles: false,
+    categories: false,
+  });
+  const prevTrackedRef = useRef({
+    products: state.products,
+    phoneCalls: state.phoneCalls,
+    tasks: state.tasks,
+    callLogs: state.callLogs,
+    users: state.users,
+    roles: state.roles,
+    categories: state.categories,
+  });
+
+  const refreshPendingFlag = useCallback(() => {
+    const d = dirtySyncRef.current;
+    setHasPendingAutoSync(
+      d.products ||
+        d.phoneCalls ||
+        d.tasks ||
+        d.callLogs ||
+        d.usersRoles ||
+        d.categories
+    );
+  }, []);
+
+  const clearAllDirtyFlags = useCallback(() => {
+    dirtySyncRef.current = {
+      products: false,
+      phoneCalls: false,
+      tasks: false,
+      callLogs: false,
+      usersRoles: false,
+      categories: false,
+    };
+    setHasPendingAutoSync(false);
+  }, []);
+
+  // Track local changes so the 10-second auto-sync pushes only modified datasets without flooding Google Sheet
+  useEffect(() => {
+    if (!mountedDirtyInitRef.current) {
+      mountedDirtyInitRef.current = true;
+      prevTrackedRef.current = {
+        products: state.products,
+        phoneCalls: state.phoneCalls,
+        tasks: state.tasks,
+        callLogs: state.callLogs,
+        users: state.users,
+        roles: state.roles,
+        categories: state.categories,
+      };
+      return;
+    }
+    const prev = prevTrackedRef.current;
+    if (!skipDirtyRef.current) {
+      if (state.products !== prev.products) dirtySyncRef.current.products = true;
+      if (state.phoneCalls !== prev.phoneCalls) dirtySyncRef.current.phoneCalls = true;
+      if (state.tasks !== prev.tasks) dirtySyncRef.current.tasks = true;
+      if (state.callLogs !== prev.callLogs) dirtySyncRef.current.callLogs = true;
+      if (state.users !== prev.users || state.roles !== prev.roles) {
+        dirtySyncRef.current.usersRoles = true;
+      }
+      if (state.categories !== prev.categories) {
+        dirtySyncRef.current.categories = true;
+      }
+      refreshPendingFlag();
+    } else {
+      skipDirtyRef.current = false;
+    }
+    prevTrackedRef.current = {
+      products: state.products,
+      phoneCalls: state.phoneCalls,
+      tasks: state.tasks,
+      callLogs: state.callLogs,
+      users: state.users,
+      roles: state.roles,
+      categories: state.categories,
+    };
+  }, [
+    state.products,
+    state.phoneCalls,
+    state.tasks,
+    state.callLogs,
+    state.users,
+    state.roles,
+    state.categories,
+    refreshPendingFlag,
+  ]);
 
   useEffect(() => {
     try {
@@ -593,6 +695,7 @@ export default function App() {
       }
 
       const remote = pullRes.data;
+      skipDirtyRef.current = true;
       setState((prev) => {
         const localOpEmpty =
           prev.products.length === 0 &&
@@ -2372,53 +2475,97 @@ export default function App() {
     setBusyConnectionId(null);
   };
 
+  // Safe non-overlapping 10-second background Auto-Sync for all modified tabs (including Users, Roles & Settings)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (syncInFlightRef.current) return;
+      const d = dirtySyncRef.current;
+      const anyDirty =
+        d.products ||
+        d.phoneCalls ||
+        d.tasks ||
+        d.callLogs ||
+        d.usersRoles ||
+        d.categories;
+      if (!anyDirty) return;
+
+      const snapshot = latestStateRef.current;
+      const envUrl = serverEnvGasUrlRef.current;
+      const targets = snapshot.connections
+        .map((c) =>
+          !c.webAppUrl?.trim() && envUrl ? { ...c, webAppUrl: envUrl } : c
+        )
+        .filter(
+          (c) =>
+            c.autoSync &&
+            c.target === 'unified' &&
+            isValidAppsScriptUrl(c.webAppUrl)
+        );
+      if (targets.length === 0) return;
+
+      const batchFlags: DirtySyncFlags = { ...d };
+      dirtySyncRef.current = {
+        products: false,
+        phoneCalls: false,
+        tasks: false,
+        callLogs: false,
+        usersRoles: false,
+        categories: false,
+      };
+      setHasPendingAutoSync(false);
+      syncInFlightRef.current = true;
+
+      void (async () => {
+        try {
+          for (const conn of targets) {
+            const res = await syncDirtyTabsToSheet(conn, batchFlags, snapshot);
+            if (!res.ok) {
+              dirtySyncRef.current = {
+                products: dirtySyncRef.current.products || batchFlags.products,
+                phoneCalls: dirtySyncRef.current.phoneCalls || batchFlags.phoneCalls,
+                tasks: dirtySyncRef.current.tasks || batchFlags.tasks,
+                callLogs: dirtySyncRef.current.callLogs || batchFlags.callLogs,
+                usersRoles: dirtySyncRef.current.usersRoles || batchFlags.usersRoles,
+                categories: dirtySyncRef.current.categories || batchFlags.categories,
+              };
+              refreshPendingFlag();
+              updateConnectionStatus(conn.id, {
+                status: 'error',
+                lastMessage: res.error || 'Auto-sync failed — will retry in 10s.',
+              });
+              notifyToast(
+                'Auto-Sync (10s) Failed',
+                res.error || 'Could not sync changes to Google Sheet. Will retry in 10s.'
+              );
+            } else {
+              updateConnectionStatus(conn.id, {
+                status: 'connected',
+                lastSyncedAt: new Date().toISOString(),
+                lastMessage: res.message
+                  ? `Auto-synced (10s) · ${res.message}`
+                  : 'Auto-synced (10s) with Google Sheet.',
+              });
+            }
+          }
+        } finally {
+          syncInFlightRef.current = false;
+        }
+      })();
+    }, 10000);
+
+    return () => window.clearInterval(timer);
+  }, [refreshPendingFlag, notifyToast]);
+
   const autoSyncUsersAndRoles = useCallback(
     (
-      nextUsers: UserAccount[],
-      nextRoles: RoleDefinition[],
-      connectionsOverride?: AppsScriptConnection[]
+      _nextUsers: UserAccount[],
+      _nextRoles: RoleDefinition[],
+      _connectionsOverride?: AppsScriptConnection[]
     ) => {
-      const conns = (connectionsOverride ?? state.connections).map((c) =>
-        !c.webAppUrl?.trim() && serverEnvGasUrl
-          ? { ...c, webAppUrl: serverEnvGasUrl }
-          : c
-      );
-      const targets = conns.filter(
-        (c) =>
-          c.autoSync &&
-          c.target === 'unified' &&
-          isValidAppsScriptUrl(c.webAppUrl)
-      );
-      if (targets.length === 0) {
-        notifyToast(
-          'Users Saved Locally Only',
-          'Connect a Google Sheet URL with Auto-Sync ON to save users directly to Google Sheet.'
-        );
-        return;
-      }
-      targets.forEach((conn) => {
-        void (async () => {
-          const res = await syncUsersAndRolesToSheet(conn, nextUsers, nextRoles);
-          updateConnectionStatus(conn.id, {
-            status: res.ok ? 'connected' : 'error',
-            lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
-            lastMessage: res.ok
-              ? res.message ||
-                `Synced ${nextUsers.length} Users & ${nextRoles.length} Roles to Google Sheet.`
-              : res.error || 'Failed to sync Users & Roles to Google Sheet.',
-          });
-          notifyToast(
-            res.ok
-              ? 'Synced to Google Sheet'
-              : 'Google Sheet Sync Failed',
-            res.ok
-              ? `${nextUsers.length} Users & ${nextRoles.length} Roles saved live to Google Sheet.`
-              : res.error || 'Could not update Users tab in Google Sheet.'
-          );
-        })();
-      });
+      dirtySyncRef.current.usersRoles = true;
+      refreshPendingFlag();
     },
-    [state.connections, serverEnvGasUrl, notifyToast]
+    [refreshPendingFlag]
   );
 
   const handleManualSyncUsers = async () => {
@@ -2436,64 +2583,46 @@ export default function App() {
       );
       return;
     }
-    for (const conn of unifiedConns) {
-      setBusyConnectionId(conn.id);
-      const res = await syncUsersAndRolesToSheet(conn, state.users, state.roles);
-      updateConnectionStatus(conn.id, {
-        status: res.ok ? 'connected' : 'error',
-        lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
-        lastMessage: res.ok
-          ? res.message ||
-            `Synced ${state.users.length} Users & ${state.roles.length} Roles to Google Sheet.`
-          : res.error || 'Failed to sync Users & Roles to Google Sheet.',
-      });
-      notifyToast(
-        res.ok ? 'Users Synced to Google Sheet' : 'Users Sync Failed',
-        res.ok
-          ? res.message || `${state.users.length} Users & ${state.roles.length} Roles synced.`
-          : res.error || 'Check your Apps Script deployment URL and permissions.'
-      );
-      setBusyConnectionId(null);
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    try {
+      for (const conn of unifiedConns) {
+        setBusyConnectionId(conn.id);
+        const res = await syncUsersAndRolesToSheet(conn, state.users, state.roles);
+        if (res.ok) {
+          dirtySyncRef.current.usersRoles = false;
+          refreshPendingFlag();
+        }
+        updateConnectionStatus(conn.id, {
+          status: res.ok ? 'connected' : 'error',
+          lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+          lastMessage: res.ok
+            ? res.message ||
+              `Synced ${state.users.length} Users & ${state.roles.length} Roles to Google Sheet.`
+            : res.error || 'Failed to sync Users & Roles to Google Sheet.',
+        });
+        notifyToast(
+          res.ok ? 'Users & Roles Synced' : 'Users & Roles Sync Failed',
+          res.ok
+            ? res.message || `${state.users.length} Users & ${state.roles.length} Roles synced.`
+            : res.error || 'Check your Apps Script deployment URL and permissions.'
+        );
+        setBusyConnectionId(null);
+      }
+    } finally {
+      syncInFlightRef.current = false;
     }
   };
 
   const autoSyncCategories = useCallback(
     (
-      nextCategories: SystemCategories,
-      connectionsOverride?: AppsScriptConnection[]
+      _nextCategories: SystemCategories,
+      _connectionsOverride?: AppsScriptConnection[]
     ) => {
-      const conns = (connectionsOverride ?? state.connections).map((c) =>
-        !c.webAppUrl?.trim() && serverEnvGasUrl
-          ? { ...c, webAppUrl: serverEnvGasUrl }
-          : c
-      );
-      const targets = conns.filter(
-        (c) =>
-          c.autoSync &&
-          c.target === 'unified' &&
-          isValidAppsScriptUrl(c.webAppUrl)
-      );
-      if (targets.length === 0) return;
-      targets.forEach((conn) => {
-        void (async () => {
-          const res = await syncCategoriesToSheet(conn, nextCategories);
-          updateConnectionStatus(conn.id, {
-            status: res.ok ? 'connected' : 'error',
-            lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
-            lastMessage: res.ok
-              ? res.message || 'Synced Settings options to Google Sheet.'
-              : res.error || 'Failed to sync Settings options to Google Sheet.',
-          });
-          if (!res.ok) {
-            notifyToast(
-              'Settings Sync Failed',
-              res.error || 'Could not update Settings tab in Google Sheet.'
-            );
-          }
-        })();
-      });
+      dirtySyncRef.current.categories = true;
+      refreshPendingFlag();
     },
-    [state.connections, serverEnvGasUrl, notifyToast]
+    [refreshPendingFlag]
   );
 
   const handleManualSyncCategories = async () => {
@@ -2694,30 +2823,50 @@ export default function App() {
   };
 
   const handlePushConnection = async (conn: AppsScriptConnection) => {
+    const resolvedConn =
+      !conn.webAppUrl?.trim() && serverEnvGasUrl
+        ? { ...conn, webAppUrl: serverEnvGasUrl }
+        : conn;
+    if (!isValidAppsScriptUrl(resolvedConn.webAppUrl)) {
+      navigateToTab(
+        'google_sheet_api',
+        'Paste your Google Sheet Web App URL first to run Full Sheet Sync.'
+      );
+      return;
+    }
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
     setBusyConnectionId(conn.id);
-    const res = await syncAllRecordsToSheet(
-      conn,
-      state.products,
-      state.phoneCalls,
-      state.tasks,
-      state.callLogs,
-      undefined,
-      state.users,
-      state.roles,
-      state.categories
-    );
-    updateConnectionStatus(conn.id, {
-      status: res.ok ? 'connected' : 'error',
-      lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
-      lastMessage: res.ok
-        ? res.message || 'Pushed records, users/roles & settings to Google Sheet.'
-        : res.error || 'Push sync failed.',
-    });
-    notifyToast(
-      res.ok ? `Synced Data to ${conn.name}` : `Sync Failed: ${conn.name}`,
-      res.ok ? res.message || 'Sheet updated.' : res.error || ''
-    );
-    setBusyConnectionId(null);
+    try {
+      const res = await syncAllRecordsToSheet(
+        resolvedConn,
+        state.products,
+        state.phoneCalls,
+        state.tasks,
+        state.callLogs,
+        undefined,
+        state.users,
+        state.roles,
+        state.categories
+      );
+      if (res.ok) {
+        clearAllDirtyFlags();
+      }
+      updateConnectionStatus(conn.id, {
+        status: res.ok ? 'connected' : 'error',
+        lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+        lastMessage: res.ok
+          ? res.message || 'Full Sheet Sync completed (all tabs updated).'
+          : res.error || 'Full Sheet Sync failed.',
+      });
+      notifyToast(
+        res.ok ? 'Full Sheet Sync Complete' : `Full Sync Failed: ${conn.name}`,
+        res.ok ? res.message || 'All Google Sheet tabs updated.' : res.error || ''
+      );
+    } finally {
+      setBusyConnectionId(null);
+      syncInFlightRef.current = false;
+    }
   };
 
   const handlePullConnection = async (conn: AppsScriptConnection) => {
@@ -2731,6 +2880,7 @@ export default function App() {
       const pullTasks = conn.target === 'task_list' || conn.target === 'unified';
       const pullUnified = conn.target === 'unified';
 
+      skipDirtyRef.current = true;
       setState((prev) => {
         const pulledRoles =
           pullUnified && res.data?.roles && res.data.roles.length > 0
@@ -3343,6 +3493,7 @@ export default function App() {
               busyConnectionId={busyConnectionId}
               canSyncSheets={can('sync_sheets')}
               serverEnvGasUrl={serverEnvGasUrl}
+              hasPendingAutoSync={hasPendingAutoSync}
             />
           )}
 
@@ -3404,6 +3555,12 @@ export default function App() {
               )}
               isSyncingUsers={busyConnectionId !== null}
               onSyncUsers={() => void handleManualSyncUsers()}
+              onFullSheetSync={() => {
+                if (state.connections[0]) {
+                  void handlePushConnection(state.connections[0]);
+                }
+              }}
+              hasPendingAutoSync={hasPendingAutoSync}
               onOpenGoogleSheetApi={() => navigateToTab('google_sheet_api')}
             />
           )}

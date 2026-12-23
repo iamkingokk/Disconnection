@@ -74,6 +74,8 @@ interface SettingsViewProps {
   usersSyncConfigured?: boolean;
   isSyncingUsers?: boolean;
   onSyncUsers?: () => void;
+  onFullSheetSync?: () => void;
+  hasPendingAutoSync?: boolean;
   onOpenGoogleSheetApi?: () => void;
 }
 
@@ -150,6 +152,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   usersSyncConfigured = false,
   isSyncingUsers = false,
   onSyncUsers,
+  onFullSheetSync,
+  hasPendingAutoSync = false,
   onOpenGoogleSheetApi,
 }) => {
   const [subTab, setSubTab] = useState<SettingsTab>(initialSubTab ?? 'categories');
@@ -1504,7 +1508,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <RefreshCw
                       className={`w-3.5 h-3.5 ${isSyncingUsers ? 'animate-spin' : ''}`}
                     />
-                    {isSyncingUsers ? 'Syncing...' : 'Sync Users to Sheet'}
+                    {isSyncingUsers ? 'Syncing...' : 'Sync Users & Roles'}
+                  </button>
+                )}
+                {usersSyncConfigured && onFullSheetSync && (
+                  <button
+                    type="button"
+                    disabled={isSyncingUsers}
+                    onClick={onFullSheetSync}
+                    className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/90 hover:bg-white border border-blue-200 rounded-xl inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-55 whitespace-nowrap"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isSyncingUsers ? 'animate-spin' : ''}`}
+                    />
+                    Full Sheet Sync
                   </button>
                 )}
                 {!usersSyncConfigured && onOpenGoogleSheetApi && (
@@ -1537,15 +1554,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     : usersSyncStatus === 'error'
                     ? 'Google Sheet Sync Error:'
                     : usersSyncStatus === 'connected'
-                    ? 'Google Sheet Live:'
+                    ? 'Google Sheet Live (Auto-Sync 10s):'
                     : 'Google Sheet Pending:'}
                 </strong>{' '}
                 <span>
                   {usersSyncMessage ||
                     (!usersSyncConfigured
-                      ? 'Go to Google Sheet API and paste your Web App /exec URL so new users sync automatically.'
+                      ? 'Go to Google Sheet API and paste your Web App /exec URL so users & roles sync automatically.'
                       : 'Ready to sync Users & Roles.')}
                 </span>
+                {usersSyncConfigured && hasPendingAutoSync && (
+                  <span className="ml-2 text-amber-700 font-semibold">
+                    (Pending changes — auto-syncing in next 10s)
+                  </span>
+                )}
               </div>
               {usersSyncLastAt && (
                 <span className="font-mono text-[11px] opacity-80 shrink-0">

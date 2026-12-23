@@ -1517,6 +1517,23 @@ test('Fixed Admin account (Abu Bakkar / abu@speednet / IT / Super Admin) is enfo
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('ensureFixedAdminRow_(ss);'));
 });
 
+test('Code.gs bulkSync protects Roles/Users from empty overwrites, formats Roles text, flushes writes, and syncDirtyTabsToSheet is exported', async () => {
+  const { GOOGLE_APPS_SCRIPT_CODE, syncDirtyTabsToSheet } = await import(
+    '../services/appsScriptApi'
+  );
+
+  assert.equal(typeof syncDirtyTabsToSheet, 'function');
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function flushSheetChanges_()'));
+  assert.ok(
+    GOOGLE_APPS_SCRIPT_CODE.includes(
+      'formatTextColumnsInSheet_(sheet, 2, matrix.length, [1, 2, 4])'
+    )
+  );
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('if (rolesList.length) {'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('syncedParts.push('));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Synced: ' + syncedParts.join(', ') + '.'"));
+});
+
 
 
 

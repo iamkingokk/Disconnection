@@ -33,6 +33,7 @@ interface GoogleSheetApiViewProps {
   busyConnectionId: string | null;
   canSyncSheets: boolean;
   serverEnvGasUrl?: string;
+  hasPendingAutoSync?: boolean;
 }
 
 const DEPLOY_STEPS = [
@@ -84,6 +85,7 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
   busyConnectionId,
   canSyncSheets,
   serverEnvGasUrl = '',
+  hasPendingAutoSync = false,
 }) => {
   const [showScriptCode, setShowScriptCode] = useState(true);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -303,7 +305,7 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
                 }
                 className="h-3.5 w-3.5 accent-[#0071e3]"
               />
-              Auto-Sync on Save
+              Auto-Sync (Every 10s)
             </label>
           </div>
         </div>
@@ -354,7 +356,7 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
               <RefreshCw
                 className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`}
               />
-              Push All Sync
+              Full Sheet Sync
             </button>
           </div>
         </div>
@@ -375,17 +377,30 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
         </div>
 
         {primaryConn.lastMessage && (
-          <p
-            className={`text-xs ${
-              primaryConn.status === 'error'
-                ? 'text-rose-700'
-                : primaryConn.status === 'connected'
-                ? 'text-emerald-700'
-                : 'text-slate-500'
-            }`}
-          >
-            {primaryConn.lastMessage}
-          </p>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <p
+              className={
+                primaryConn.status === 'error'
+                  ? 'text-rose-700'
+                  : primaryConn.status === 'connected'
+                  ? 'text-emerald-700'
+                  : 'text-slate-500'
+              }
+            >
+              {primaryConn.lastMessage}
+            </p>
+            {primaryConn.autoSync && urlValid && (
+              <span
+                className={`text-[11px] font-medium ${
+                  hasPendingAutoSync ? 'text-amber-700' : 'text-slate-500'
+                }`}
+              >
+                {hasPendingAutoSync
+                  ? '· Changes pending (auto-syncs within 10s)'
+                  : '· Auto-sync active (every 10s)'}
+              </span>
+            )}
+          </div>
         )}
 
         {/* Vercel Permanent Auto-Connect Panel */}

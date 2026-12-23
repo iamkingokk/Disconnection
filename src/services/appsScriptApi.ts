@@ -318,6 +318,80 @@ export async function syncAllRecordsToSheet(
   });
 }
 
+export interface DirtySyncFlags {
+  products: boolean;
+  phoneCalls: boolean;
+  tasks: boolean;
+  callLogs: boolean;
+  usersRoles: boolean;
+  categories: boolean;
+}
+
+export async function syncDirtyTabsToSheet(
+  connection: AppsScriptConnection,
+  flags: DirtySyncFlags,
+  snapshot: {
+    products: ProductCollectionRecord[];
+    phoneCalls: PhoneCallRecord[];
+    tasks: TaskItem[];
+    callLogs: CallLogEntry[];
+    users: UserAccount[];
+    roles: RoleDefinition[];
+    categories: SystemCategories;
+  }
+): Promise<GasApiResponse> {
+  const isUnified = connection.target === 'unified';
+  const syncProducts =
+    flags.products &&
+    snapshot.products.length > 0 &&
+    (connection.target === 'product_collection' || isUnified);
+  const syncPhoneCalls =
+    flags.phoneCalls &&
+    snapshot.phoneCalls.length > 0 &&
+    (connection.target === 'phone_call' || isUnified);
+  const syncTasks =
+    flags.tasks &&
+    snapshot.tasks.length > 0 &&
+    (connection.target === 'task_list' || isUnified);
+  const syncCallLogs =
+    flags.callLogs &&
+    snapshot.callLogs.length > 0 &&
+    (connection.target === 'phone_call' || isUnified);
+  const syncUsersRoles =
+    flags.usersRoles &&
+    isUnified &&
+    (snapshot.users.length > 0 || snapshot.roles.length > 0);
+  const syncCategories = flags.categories && isUnified;
+
+  if (
+    !syncProducts &&
+    !syncPhoneCalls &&
+    !syncTasks &&
+    !syncCallLogs &&
+    !syncUsersRoles &&
+    !syncCategories
+  ) {
+    return { ok: true, message: 'No pending changes to auto-sync.' };
+  }
+
+  return callAppsScriptProxy(connection.webAppUrl, 'bulkSync', {
+    target: connection.target,
+    syncProducts,
+    syncPhoneCalls,
+    syncTasks,
+    syncCallLogs,
+    syncUsersRoles,
+    syncCategories,
+    products: syncProducts ? snapshot.products.map(normalizeProductDates) : [],
+    phoneCalls: syncPhoneCalls ? snapshot.phoneCalls.map(normalizePhoneCallDates) : [],
+    tasks: syncTasks ? snapshot.tasks.map(normalizeTaskDates) : [],
+    callLogs: syncCallLogs ? snapshot.callLogs.map(normalizeCallLogDates) : [],
+    users: syncUsersRoles ? snapshot.users : [],
+    roles: syncUsersRoles ? snapshot.roles : [],
+    ...(syncCategories ? { categories: snapshot.categories } : {}),
+  });
+}
+
 /**
  * Additive batch upsert for Phone Call rows (merges by Username without clearing untouched Google Sheet rows).
  * Falls back cleanly to sequential `upsertPhoneCall` calls if an older Code.gs deployment is active.
@@ -761,6 +835,7 @@ function syncRolesSheet_(ss, roles) {
       Array.isArray(r.permissions) ? r.permissions.join(', ') : ''
     ];
   });
+  formatTextColumnsInSheet_(sheet, 2, matrix.length, [1, 2, 4]);
   sheet.getRange(2, 1, matrix.length, ROLE_HEADERS.length).setValues(matrix);
   flushSheetChanges_();
 }
@@ -1398,16 +1473,38 @@ function doPost(e) {
           formatDateColumnsInSheet_(sheet, 2, matrix.length, [2]);
         }
       }
+      const syncedParts = [];
+      if (doProducts) syncedParts.push(body.products.length + ' Products');
+      if (doPhoneCalls) syncedParts.push(body.phoneCalls.length + ' Phone Calls');
+      if (doTasks) syncedParts.push(body.tasks.length + ' Tasks');
+      if (doCallLogs) syncedParts.push(body.callLogs.length + ' Call Logs');
       if (body.syncUsersRoles) {
         const rolesList = Array.isArray(body.roles) ? body.roles : [];
         const usersList = Array.isArray(body.users) ? body.users : [];
-        syncRolesSheet_(ss, rolesList);
-        syncUsersSheet_(ss, usersList, rolesList);
+        if (rolesList.length) {
+          syncRolesSheet_(ss, rolesList);
+          syncedParts.push(rolesList.length + ' Roles');
+        } else {
+          ensureRolesSheet(ss);
+        }
+        if (usersList.length) {
+          syncUsersSheet_(ss, usersList, rolesList);
+          syncedParts.push(usersList.length + ' Users');
+        } else {
+          ensureFixedAdminRow_(ss);
+        }
       }
       if (body.syncCategories && body.categories) {
         syncSettingsSheet_(ss, body.categories);
+        syncedParts.push('Settings');
       }
-      return jsonResponse({ ok: true, message: 'Bulk synchronization completed.' });
+      flushSheetChanges_();
+      return jsonResponse({
+        ok: true,
+        message: syncedParts.length
+          ? 'Synced: ' + syncedParts.join(', ') + '.'
+          : 'Bulk synchronization completed.'
+      });
     }
 
     if (action === 'fetchAll') {
