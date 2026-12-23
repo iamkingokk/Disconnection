@@ -559,9 +559,8 @@ export default function App() {
               ? {
                   ...c,
                   webAppUrl: validServerUrl,
-                  status: 'connected',
                   autoSync: true,
-                  lastMessage: 'Auto-connected via Vercel environment configuration.',
+                  lastMessage: 'Checking Vercel Google Sheet connection...',
                 }
               : c
           ),
@@ -574,7 +573,24 @@ export default function App() {
         webAppUrl: effectiveUrl,
         target: 'unified',
       });
-      if (cancelled || !pullRes.ok || !pullRes.data) return;
+      if (cancelled) return;
+      if (!pullRes.ok || !pullRes.data) {
+        setState((prev) => ({
+          ...prev,
+          connections: prev.connections.map((c, idx) =>
+            idx === 0
+              ? {
+                  ...c,
+                  webAppUrl: c.webAppUrl?.trim() || effectiveUrl,
+                  status: 'error',
+                  lastMessage:
+                    pullRes.error || 'Could not reach Google Sheet on startup.',
+                }
+              : c
+          ),
+        }));
+        return;
+      }
 
       const remote = pullRes.data;
       setState((prev) => {
@@ -683,9 +699,13 @@ export default function App() {
                   webAppUrl: c.webAppUrl?.trim() || effectiveUrl,
                   status: 'connected',
                   lastSyncedAt: new Date().toISOString(),
-                  lastMessage: validServerUrl
-                    ? 'Auto-connected & synced with Google Sheet (Vercel Env).'
-                    : 'Auto-synced with Google Sheet.',
+                  lastMessage: `Live Google Sheet synced${
+                    validServerUrl ? ' (Vercel Env)' : ''
+                  }: ${remote.users?.length ?? 0} Users, ${
+                    remote.phoneCalls?.length ?? 0
+                  } Phone Calls, ${remote.tasks?.length ?? 0} Tasks, ${
+                    remote.products?.length ?? 0
+                  } Products.`,
                 }
               : c
           ),
@@ -2359,27 +2379,42 @@ export default function App() {
       connectionsOverride?: AppsScriptConnection[]
     ) => {
       const conns = connectionsOverride ?? state.connections;
-      conns
-        .filter(
-          (c) =>
-            c.autoSync &&
-            c.target === 'unified' &&
-            isValidAppsScriptUrl(c.webAppUrl)
-        )
-        .forEach((conn) => {
-          void (async () => {
-            const res = await syncUsersAndRolesToSheet(conn, nextUsers, nextRoles);
-            updateConnectionStatus(conn.id, {
-              status: res.ok ? 'connected' : 'error',
-              lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
-              lastMessage: res.ok
-                ? res.message || 'Synced Users & Roles to Google Sheet.'
-                : res.error || 'Failed to sync Users & Roles to Google Sheet.',
-            });
-          })();
-        });
+      const targets = conns.filter(
+        (c) =>
+          c.autoSync &&
+          c.target === 'unified' &&
+          isValidAppsScriptUrl(c.webAppUrl)
+      );
+      if (targets.length === 0) {
+        notifyToast(
+          'Users Saved Locally Only',
+          'Connect a Google Sheet URL with Auto-Sync ON to save users directly to Google Sheet.'
+        );
+        return;
+      }
+      targets.forEach((conn) => {
+        void (async () => {
+          const res = await syncUsersAndRolesToSheet(conn, nextUsers, nextRoles);
+          updateConnectionStatus(conn.id, {
+            status: res.ok ? 'connected' : 'error',
+            lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+            lastMessage: res.ok
+              ? res.message ||
+                `Synced ${nextUsers.length} Users & ${nextRoles.length} Roles to Google Sheet.`
+              : res.error || 'Failed to sync Users & Roles to Google Sheet.',
+          });
+          notifyToast(
+            res.ok
+              ? 'Synced to Google Sheet'
+              : 'Google Sheet Sync Failed',
+            res.ok
+              ? `${nextUsers.length} Users & ${nextRoles.length} Roles saved live to Google Sheet.`
+              : res.error || 'Could not update Users tab in Google Sheet.'
+          );
+        })();
+      });
     },
-    [state.connections]
+    [state.connections, notifyToast]
   );
 
   const autoSyncCategories = useCallback(
@@ -2388,27 +2423,33 @@ export default function App() {
       connectionsOverride?: AppsScriptConnection[]
     ) => {
       const conns = connectionsOverride ?? state.connections;
-      conns
-        .filter(
-          (c) =>
-            c.autoSync &&
-            c.target === 'unified' &&
-            isValidAppsScriptUrl(c.webAppUrl)
-        )
-        .forEach((conn) => {
-          void (async () => {
-            const res = await syncCategoriesToSheet(conn, nextCategories);
-            updateConnectionStatus(conn.id, {
-              status: res.ok ? 'connected' : 'error',
-              lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
-              lastMessage: res.ok
-                ? res.message || 'Synced Settings options to Google Sheet.'
-                : res.error || 'Failed to sync Settings options to Google Sheet.',
-            });
-          })();
-        });
+      const targets = conns.filter(
+        (c) =>
+          c.autoSync &&
+          c.target === 'unified' &&
+          isValidAppsScriptUrl(c.webAppUrl)
+      );
+      if (targets.length === 0) return;
+      targets.forEach((conn) => {
+        void (async () => {
+          const res = await syncCategoriesToSheet(conn, nextCategories);
+          updateConnectionStatus(conn.id, {
+            status: res.ok ? 'connected' : 'error',
+            lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+            lastMessage: res.ok
+              ? res.message || 'Synced Settings options to Google Sheet.'
+              : res.error || 'Failed to sync Settings options to Google Sheet.',
+          });
+          if (!res.ok) {
+            notifyToast(
+              'Settings Sync Failed',
+              res.error || 'Could not update Settings tab in Google Sheet.'
+            );
+          }
+        })();
+      });
     },
-    [state.connections]
+    [state.connections, notifyToast]
   );
 
   const handleManualSyncCategories = async () => {
@@ -2548,7 +2589,7 @@ export default function App() {
           isValidAppsScriptUrl(c.webAppUrl)
       );
 
-      let syncedOk = unifiedConns.length === 0;
+      let syncedOk = false;
       for (const conn of unifiedConns) {
         let res = await syncUserRecordToSheet(conn, normalizedUser, state.roles);
         if (!res.ok && /unknown action/i.test(res.error || '')) {
@@ -2565,10 +2606,12 @@ export default function App() {
       }
 
       notifyToast(
-        'Credentials Updated Successfully',
+        syncedOk ? 'Credentials Synced to Google Sheet' : 'Credentials Saved Locally Only',
         syncedOk
-          ? `Username & password updated for ${normalizedUser.name}`
-          : `Saved locally for ${normalizedUser.name} (Google Sheet sync pending)`
+          ? `Username & password updated live in Google Sheet for ${normalizedUser.name}`
+          : unifiedConns.length === 0
+          ? `Saved locally for ${normalizedUser.name} (Google Sheet URL not connected)`
+          : `Saved locally for ${normalizedUser.name} — Google Sheet sync failed`
       );
     },
     [state.users, state.roles, state.connections, notifyToast]
@@ -2742,16 +2785,26 @@ export default function App() {
         };
       });
     }
+    const pullSummary =
+      res.ok && res.data
+        ? `Pulled ${res.data.users?.length ?? 0} Users, ${
+            res.data.phoneCalls?.length ?? 0
+          } Phone Calls, ${res.data.tasks?.length ?? 0} Tasks, ${
+            res.data.products?.length ?? 0
+          } Products, ${res.data.callLogs?.length ?? 0} Call Logs from Google Sheet.`
+        : '';
     updateConnectionStatus(conn.id, {
       status: res.ok ? 'connected' : 'error',
       lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
       lastMessage: res.ok
-        ? 'Pulled latest records, users/roles & settings from Google Sheet.'
+        ? pullSummary || 'Pulled latest records, users/roles & settings from Google Sheet.'
         : res.error || 'Pull failed.',
     });
     notifyToast(
-      res.ok ? `Pulled Sheet Data (${conn.name})` : `Pull Failed: ${conn.name}`,
-      res.ok ? 'Portal tables & settings updated from Google Sheet.' : res.error || ''
+      res.ok ? `Pulled Live Sheet Data (${conn.name})` : `Pull Failed: ${conn.name}`,
+      res.ok
+        ? pullSummary || 'Portal tables & settings updated from Google Sheet.'
+        : res.error || ''
     );
     setBusyConnectionId(null);
   };
