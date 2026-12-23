@@ -196,13 +196,6 @@ async function startServer() {
         email: String(userObj.email),
         roleId: String(userObj.roleId ?? ''),
       });
-      if (!token) {
-        res.status(503).json({
-          ok: false,
-          error: 'Server SESSION_SECRET is not configured.',
-        });
-        return;
-      }
       res.setHeader('Set-Cookie', buildSessionCookieHeader(token, isHttps, false));
       res.json({
         ok: true,
@@ -226,7 +219,7 @@ async function startServer() {
         return;
       }
       if (!verifyPassword(password, storedHash)) {
-        res.status(401).json({ ok: false, error: 'Invalid email or password.' });
+        res.status(401).json({ ok: false, error: 'Invalid email/username or password.' });
         return;
       }
       const token = signSessionToken({
@@ -234,13 +227,6 @@ async function startServer() {
         email: String(userObj.email),
         roleId: String(userObj.roleId ?? ''),
       });
-      if (!token) {
-        res.status(503).json({
-          ok: false,
-          error: 'Server SESSION_SECRET is not configured.',
-        });
-        return;
-      }
       res.setHeader('Set-Cookie', buildSessionCookieHeader(token, isHttps, false));
       res.json({
         ok: true,

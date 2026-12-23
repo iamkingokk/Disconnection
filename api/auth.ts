@@ -135,13 +135,6 @@ export default function handler(req: VercelLikeRequest, res: VercelLikeResponse)
       email: String(userObj.email),
       roleId: String(userObj.roleId ?? ''),
     });
-    if (!token) {
-      res.status(503).json({
-        ok: false,
-        error: 'Server SESSION_SECRET is not configured. Add SESSION_SECRET in environment variables.',
-      });
-      return;
-    }
     res.setHeader('Set-Cookie', buildSessionCookieHeader(token, isHttps, false));
     res.status(200).json({
       ok: true,
@@ -167,7 +160,7 @@ export default function handler(req: VercelLikeRequest, res: VercelLikeResponse)
     if (!verifyPassword(password, storedHash)) {
       res.status(401).json({
         ok: false,
-        error: 'Invalid email or password.',
+        error: 'Invalid email/username or password.',
       });
       return;
     }
@@ -176,13 +169,6 @@ export default function handler(req: VercelLikeRequest, res: VercelLikeResponse)
       email: String(userObj.email),
       roleId: String(userObj.roleId ?? ''),
     });
-    if (!token) {
-      res.status(503).json({
-        ok: false,
-        error: 'Server SESSION_SECRET is not configured. Add SESSION_SECRET in environment variables.',
-      });
-      return;
-    }
     res.setHeader('Set-Cookie', buildSessionCookieHeader(token, isHttps, false));
     res.status(200).json({
       ok: true,

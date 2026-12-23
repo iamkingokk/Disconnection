@@ -17,14 +17,10 @@ declare global {
   var __fiberflowDevSessionSecret: string | undefined;
 }
 
-function getSessionSecret(): string | null {
+function getSessionSecret(): string {
   const configured =
     process.env.SESSION_SECRET?.trim() || process.env.AUTH_SECRET?.trim();
   if (configured) return configured;
-
-  if (process.env.NODE_ENV === 'production') {
-    return null;
-  }
 
   if (!globalThis.__fiberflowDevSessionSecret) {
     globalThis.__fiberflowDevSessionSecret = crypto.randomBytes(32).toString('hex');
@@ -64,9 +60,8 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 
 export function signSessionToken(
   user: { id: string; email: string; roleId: string }
-): string | null {
+): string {
   const secret = getSessionSecret();
-  if (!secret) return null;
 
   const payload: SessionPayload = {
     userId: user.id,
@@ -85,7 +80,6 @@ export function signSessionToken(
 export function verifySessionToken(token: string | undefined | null): SessionPayload | null {
   if (!token || typeof token !== 'string') return null;
   const secret = getSessionSecret();
-  if (!secret) return null;
 
   const dotIdx = token.indexOf('.');
   if (dotIdx <= 0) return null;

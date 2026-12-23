@@ -1259,6 +1259,25 @@ test('Call Reminder notifications partition Today vs Upcoming with 4-field forma
   const decoded = verifySessionToken(token);
   assert.equal(decoded?.userId, staff.id);
   assert.equal(verifySessionToken(`${token}tampered`), null);
+
+  // Verify production mode without SESSION_SECRET still signs/verifies via in-memory fallback
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevSessionSecret = process.env.SESSION_SECRET;
+  const prevAuthSecret = process.env.AUTH_SECRET;
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.SESSION_SECRET;
+    delete process.env.AUTH_SECRET;
+    const prodToken = signSessionToken(staff);
+    assert.ok(prodToken);
+    assert.equal(verifySessionToken(prodToken)?.userId, staff.id);
+  } finally {
+    process.env.NODE_ENV = prevNodeEnv;
+    if (prevSessionSecret !== undefined) process.env.SESSION_SECRET = prevSessionSecret;
+    else delete process.env.SESSION_SECRET;
+    if (prevAuthSecret !== undefined) process.env.AUTH_SECRET = prevAuthSecret;
+    else delete process.env.AUTH_SECRET;
+  }
 });
 
 test('Settings syncs to Google Sheet Settings tab, Page-Wise View/Add/Edit permissions isolate access, and Product Collection delete is permanently disabled', async () => {
