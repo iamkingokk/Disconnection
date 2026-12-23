@@ -9,8 +9,10 @@ import {
   MapPin,
   Phone,
   PhoneCall,
+  RefreshCw,
   Search,
   Send,
+  User,
   X,
 } from 'lucide-react';
 import {
@@ -20,12 +22,15 @@ import {
   OfficeBadgeColor,
   OfficeSequenceRule,
   RoleDefinition,
+  SystemCategories,
   TaskItem,
   UserAccount,
 } from '../types/portal';
 import {
+  formatPortalDateTime,
   getVisibleTasksForUser,
   isMonthSheetLocked,
+  isTaskOwnedByUser,
   resolveTaskOffice,
 } from '../utils/portalLogic';
 
@@ -42,44 +47,49 @@ interface TaskListViewProps {
   tasks: TaskItem[];
   users: UserAccount[];
   roles: RoleDefinition[];
+  categories: SystemCategories;
   activeUser: UserAccount;
   officeRules: OfficeSequenceRule[];
   monthLocks: Record<MonthKey, MonthLockSetting>;
   canManageTasks: boolean;
+  canSync?: boolean;
+  isSyncing?: boolean;
+  onSyncSheets?: () => void;
   onAssignTaskToCollection: (
     taskId: string,
     assignedUserId: string,
-    targetMonth: MonthKey
+    targetMonth: MonthKey,
+    reasonForLeaving?: string
   ) => void;
   onJumpToPhoneCall: () => void;
 }
 
 function formatDateTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso || '—';
-  return date.toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return formatPortalDateTime(iso, '—');
 }
 
 export const TaskListView: React.FC<TaskListViewProps> = ({
   tasks,
   users,
   roles,
+  categories,
   activeUser,
   officeRules,
   monthLocks,
   canManageTasks,
+  canSync = false,
+  isSyncing = false,
+  onSyncSheets,
   onAssignTaskToCollection,
   onJumpToPhoneCall,
 }) => {
   const [officeFilter, setOfficeFilter] = useState<string>('All');
+  const [callerFilter, setCallerFilter] = useState<string>('All');
   const [search, setSearch] = useState('');
   const [draftAssignees, setDraftAssignees] = useState<Record<string, string>>({});
+  const [draftReasonsForLeaving, setDraftReasonsForLeaving] = useState<
+    Record<string, string>
+  >({});
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
 
   // Sheet Month ALWAYS follows the current running calendar month
@@ -89,7 +99,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
     [runningMonth, monthLocks]
   );
 
-  // Strict branch isolation: branch employees only see their own office's tasks
+  // Strict caller & branch isolation: logged-in callers see only tasks in their name; Super Admin sees all
   const accessScope = useMemo(
     () => getVisibleTasksForUser(tasks, activeUser, roles, officeRules),
     [tasks, activeUser, roles, officeRules]
@@ -99,6 +109,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   const visibleOfficeRules = accessScope.allowedOffices;
 
   useEffect(() => {
+    setCallerFilter('All');
     if (accessScope.canViewAllOffices) {
       setOfficeFilter('All');
     } else if (visibleOfficeRules.length === 1) {
@@ -117,6 +128,23 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   }, []);
 
   const activeUsers = useMemo(() => users.filter((u) => u.active), [users]);
+
+  const callerOwners = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const t of scopedTasks) {
+      const label = t.callBy.trim() || 'Unassigned';
+      const key = label.toLowerCase();
+      const existing = counts.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        counts.set(key, { label, count: 1 });
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([key, val]) => ({ key, ...val }))
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }, [scopedTasks]);
 
   const getEligibleAssignees = (taskOffice: OfficeSequenceRule | null) => {
     if (!taskOffice) return activeUsers;
@@ -150,6 +178,10 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
         return off?.id === officeFilter;
       })
       .filter((t) => {
+        if (callerFilter === 'All') return true;
+        return (t.callBy.trim() || 'Unassigned').toLowerCase() === callerFilter;
+      })
+      .filter((t) => {
         if (!q) return true;
         const offName = (resolveTaskOffice(t, officeRules)?.officeName ?? '').toLowerCase();
         return (
@@ -167,7 +199,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
         (a, b) =>
           new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
       );
-  }, [scopedTasks, officeFilter, officeRules, search]);
+  }, [scopedTasks, officeFilter, callerFilter, officeRules, search]);
 
   const detailTask = useMemo(
     () => (detailTaskId ? scopedTasks.find((t) => t.id === detailTaskId) ?? null : null),
@@ -183,17 +215,34 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
             Task List
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Stage 2 · Branch-separated queue · Assigning a task auto-enters{' '}
+            Stage 2 · Pending collection assignment queue · Assigning a task auto-enters{' '}
             <span className="font-semibold text-slate-800">{runningMonth}</span> Product Collection up to{' '}
             <span className="font-semibold text-slate-800">Plan</span> and removes the task from this list.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
+          <span className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-blue-50/90 text-[#0071e3] border border-blue-200/80 whitespace-nowrap">
+            <User className="w-3.5 h-3.5" />
+            {accessScope.isCallerScoped
+              ? `My Tasks (${activeUser.name})`
+              : `All Callers Overview (${activeUser.name})`}
+          </span>
           <span className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-emerald-50/90 text-emerald-800 border border-emerald-200/80 whitespace-nowrap">
             <span className="h-2 w-2 rounded-full bg-emerald-500" />
             Running Sheet: {runningMonth} ({runningMonthLock.windowLabel})
           </span>
+          {canSync && onSyncSheets && (
+            <button
+              type="button"
+              onClick={onSyncSheets}
+              disabled={isSyncing}
+              className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/80 hover:bg-white border border-blue-200/80 rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+              Sync Sheet
+            </button>
+          )}
           <button
             type="button"
             onClick={onJumpToPhoneCall}
@@ -205,72 +254,130 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
         </div>
       </div>
 
-      {/* Strict 3-Branch Office Filter Bar */}
-      <div className="glass-panel rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2">
-        <div
-          role="tablist"
-          aria-label="Filter tasks by branch office"
-          className="flex flex-wrap items-center gap-1.5"
-        >
-          {(accessScope.canViewAllOffices || visibleOfficeRules.length > 1) && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={officeFilter === 'All'}
-              onClick={() => setOfficeFilter('All')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                officeFilter === 'All'
-                  ? 'bg-[#0071e3] text-white shadow-xs'
-                  : 'bg-white/75 text-slate-700 hover:bg-blue-50 border border-slate-200/70'
-              }`}
-            >
-              <Building2 className="w-3.5 h-3.5" />
-              {accessScope.canViewAllOffices
-                ? `All Offices (${scopedTasks.length})`
-                : `My Offices (${scopedTasks.length})`}
-            </button>
-          )}
-
-          {visibleOfficeRules.map((rule) => {
-            const cnt = officeCounts.get(rule.id) ?? 0;
-            const isSelected = officeFilter === rule.id;
-            return (
+      {/* Office Filter Bar (shown only when office rules exist) */}
+      {visibleOfficeRules.length > 0 && (
+        <div className="glass-panel rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="tablist"
+            aria-label="Filter tasks by branch office"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {(accessScope.canViewAllOffices || visibleOfficeRules.length > 1) && (
               <button
-                key={rule.id}
                 type="button"
                 role="tab"
-                aria-selected={isSelected}
-                onClick={() => setOfficeFilter(rule.id)}
+                aria-selected={officeFilter === 'All'}
+                onClick={() => setOfficeFilter('All')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                  isSelected
+                  officeFilter === 'All'
                     ? 'bg-[#0071e3] text-white shadow-xs'
                     : 'bg-white/75 text-slate-700 hover:bg-blue-50 border border-slate-200/70'
                 }`}
               >
-                <Building2 className="w-3.5 h-3.5 opacity-80" />
-                <span>{rule.officeName}</span>
-                <span
-                  className={`font-mono text-[11px] tabular-nums px-1.5 rounded-full ${
+                <Building2 className="w-3.5 h-3.5" />
+                {accessScope.canViewAllOffices
+                  ? `All Offices (${scopedTasks.length})`
+                  : `My Offices (${scopedTasks.length})`}
+              </button>
+            )}
+
+            {visibleOfficeRules.map((rule) => {
+              const cnt = officeCounts.get(rule.id) ?? 0;
+              const isSelected = officeFilter === rule.id;
+              return (
+                <button
+                  key={rule.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setOfficeFilter(rule.id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
                     isSelected
-                      ? 'bg-white/25 text-white'
-                      : 'bg-blue-50 text-[#0071e3]'
+                      ? 'bg-[#0071e3] text-white shadow-xs'
+                      : 'bg-white/75 text-slate-700 hover:bg-blue-50 border border-slate-200/70'
                   }`}
                 >
-                  {cnt}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                  <Building2 className="w-3.5 h-3.5 opacity-80" />
+                  <span>{rule.officeName}</span>
+                  <span
+                    className={`font-mono text-[11px] tabular-nums px-1.5 rounded-full ${
+                      isSelected
+                        ? 'bg-white/25 text-white'
+                        : 'bg-blue-50 text-[#0071e3]'
+                    }`}
+                  >
+                    {cnt}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
 
-        {accessScope.isRestrictedToAssignedOffices &&
-          visibleOfficeRules.length > 0 && (
+          {accessScope.isRestrictedToAssignedOffices && (
             <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-semibold bg-emerald-50/90 text-emerald-800 border border-emerald-200/80 whitespace-nowrap">
               <Lock className="w-3 h-3" />
               Assigned Office Only
             </span>
           )}
-      </div>
+        </div>
+      )}
+
+      {/* Caller Owner Filter Bar (Super Admin overview across callers) */}
+      {!accessScope.isCallerScoped && callerOwners.length > 0 && (
+        <div className="glass-panel rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="tablist"
+            aria-label="Filter tasks by caller"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={callerFilter === 'All'}
+              onClick={() => setCallerFilter('All')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                callerFilter === 'All'
+                  ? 'bg-[#0071e3] text-white shadow-xs'
+                  : 'bg-white/75 text-slate-700 hover:bg-blue-50 border border-slate-200/70'
+              }`}
+            >
+              <User className="w-3.5 h-3.5" />
+              All Callers ({scopedTasks.length})
+            </button>
+            {callerOwners.map((owner) => {
+              const isSelected = callerFilter === owner.key;
+              return (
+                <button
+                  key={owner.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setCallerFilter(owner.key)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                    isSelected
+                      ? 'bg-[#0071e3] text-white shadow-xs'
+                      : 'bg-white/75 text-slate-700 hover:bg-blue-50 border border-slate-200/70'
+                  }`}
+                >
+                  <span>{owner.label}</span>
+                  <span
+                    className={`font-mono text-[11px] tabular-nums px-1.5 rounded-full ${
+                      isSelected
+                        ? 'bg-white/25 text-white'
+                        : 'bg-blue-50 text-[#0071e3]'
+                    }`}
+                  >
+                    {owner.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <span className="text-[11px] font-medium text-slate-500">
+            Tasks stay tagged under the user who placed the call
+          </span>
+        </div>
+      )}
 
       {/* Compact 3-Stage Flow + Search */}
       <div className="glass-panel rounded-2xl p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -332,10 +439,14 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
         {filteredTasks.length === 0 ? (
           <div className="py-12 px-6 text-center">
             <p className="text-sm font-semibold text-slate-700">
-              No pending tasks in this branch view
+              {accessScope.isCallerScoped
+                ? `No pending tasks under ${activeUser.name}`
+                : 'No pending tasks in queue'}
             </p>
             <p className="text-xs text-slate-500 mt-1">
-              Complete a call and click Done (✓) in Phone Call to queue subscribers here before Product Collection.
+              {accessScope.isCallerScoped
+                ? `Log a call as ${activeUser.name} and click Done (✓) in Phone Call to queue a task in your name.`
+                : 'Complete a call and click Done (✓) in Phone Call to queue subscribers here before Product Collection.'}
             </p>
             <button
               type="button"
@@ -347,13 +458,15 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
           </div>
         ) : (
           <div className="overflow-x-auto portal-scroll">
-            <table className="w-full text-left border-collapse min-w-[740px]">
+            <table className="w-full text-left border-collapse min-w-[960px]">
               <thead>
                 <tr className="border-b border-slate-200/80 bg-white/60 text-[11px] font-semibold text-slate-600">
                   <th className="py-3 px-3.5 whitespace-nowrap">Subscriber</th>
                   <th className="py-3 px-3 whitespace-nowrap">Plan &amp; Mobile</th>
-                  <th className="py-3 px-3 whitespace-nowrap">Reason</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Call By (Owner)</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Call Reason</th>
                   <th className="py-3 px-3 whitespace-nowrap">Sheet</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Reason for Leaving</th>
                   <th className="py-3 px-3 whitespace-nowrap">Assign User</th>
                   <th className="py-3 px-3.5 text-right whitespace-nowrap">Action</th>
                 </tr>
@@ -368,6 +481,8 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                     '';
                   const selectedAssignee =
                     draftAssignees[task.id] ?? defaultForTask;
+                  const selectedReasonForLeaving =
+                    draftReasonsForLeaving[task.id] ?? task.reasonForLeaving ?? '';
 
                   return (
                     <tr
@@ -423,11 +538,49 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
+                        {(() => {
+                          const ownerName = task.callBy || 'Unassigned';
+                          const isMine = isTaskOwnedByUser(task, activeUser);
+                          const ownerInitials = ownerName
+                            .split(' ')
+                            .map((part) => part[0])
+                            .slice(0, 2)
+                            .join('')
+                            .toUpperCase();
+                          return (
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                                isMine
+                                  ? 'bg-blue-50 text-[#0071e3] border-blue-200/80'
+                                  : 'bg-slate-100/90 text-slate-700 border-slate-200/80'
+                              }`}
+                            >
+                              <span
+                                className={`h-4 w-4 rounded-full text-[9px] font-bold flex items-center justify-center shrink-0 ${
+                                  isMine
+                                    ? 'bg-[#0071e3] text-white'
+                                    : 'bg-slate-500 text-white'
+                                }`}
+                              >
+                                {ownerInitials || 'U'}
+                              </span>
+                              <span>{ownerName}</span>
+                              {isMine && (
+                                <span className="text-[10px] font-bold opacity-80">
+                                  (You)
+                                </span>
+                              )}
+                            </span>
+                          );
+                        })()}
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap">
                         <span className="block font-medium text-slate-800">
                           {task.callReason}
                         </span>
-                        <span className="block text-[11px] text-slate-400 mt-0.5">
-                          By {task.callBy}
+                        <span className="block text-[11px] font-mono text-slate-400 mt-0.5">
+                          {formatDateTime(task.calledAt)}
                         </span>
                       </td>
 
@@ -439,6 +592,28 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                           <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                           {runningMonth}
                         </span>
+                      </td>
+
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <select
+                          aria-label={`Reason for leaving for ${task.username}`}
+                          disabled={!canManageTasks}
+                          value={selectedReasonForLeaving}
+                          onChange={(e) =>
+                            setDraftReasonsForLeaving((prev) => ({
+                              ...prev,
+                              [task.id]: e.target.value,
+                            }))
+                          }
+                          className="glass-input px-2.5 py-1.5 text-xs rounded-lg text-slate-800 w-[154px]"
+                        >
+                          <option value="">Select Reason...</option>
+                          {categories.reasonsForLeaving.map((r) => (
+                            <option key={r} value={r}>
+                              {r}
+                            </option>
+                          ))}
+                        </select>
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
@@ -481,7 +656,8 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                               onAssignTaskToCollection(
                                 task.id,
                                 selectedAssignee,
-                                runningMonth
+                                runningMonth,
+                                selectedReasonForLeaving
                               )
                             }
                             className="px-2.5 py-1.5 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-lg shadow-xs transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
@@ -511,6 +687,8 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
             '';
           const selectedAssignee =
             draftAssignees[detailTask.id] ?? defaultForTask;
+          const selectedReasonForLeaving =
+            draftReasonsForLeaving[detailTask.id] ?? detailTask.reasonForLeaving ?? '';
 
           return (
             <div
@@ -629,10 +807,10 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                     <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
                       Assign &amp; Move to Running Month Collection
                     </p>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div>
                         <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                          Assign User ({taskOffice?.officeName ?? 'Branch'})
+                          {taskOffice ? `Assign User (${taskOffice.officeName})` : 'Assign User'}
                         </label>
                         <select
                           disabled={!canManageTasks}
@@ -648,6 +826,29 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                           {eligibleStaff.map((u) => (
                             <option key={u.id} value={u.id}>
                               {u.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Reason for Leaving
+                        </label>
+                        <select
+                          disabled={!canManageTasks}
+                          value={selectedReasonForLeaving}
+                          onChange={(e) =>
+                            setDraftReasonsForLeaving((prev) => ({
+                              ...prev,
+                              [detailTask.id]: e.target.value,
+                            }))
+                          }
+                          className="glass-input w-full px-3 py-2 text-xs rounded-xl text-slate-800"
+                        >
+                          <option value="">Select Reason...</option>
+                          {categories.reasonsForLeaving.map((r) => (
+                            <option key={r} value={r}>
+                              {r}
                             </option>
                           ))}
                         </select>
@@ -680,7 +881,8 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                       onAssignTaskToCollection(
                         detailTask.id,
                         selectedAssignee,
-                        runningMonth
+                        runningMonth,
+                        selectedReasonForLeaving
                       );
                       setDetailTaskId(null);
                     }}

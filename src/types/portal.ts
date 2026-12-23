@@ -82,7 +82,6 @@ export const PHONE_CALL_EXPORT_HEADERS = [
   '1st Call Remarks',
   '2nd Call Remarks',
   'Reason',
-  'Office',
 ] as const;
 
 export type PhoneCallStatus = 'Expired' | 'Lock';
@@ -210,6 +209,7 @@ export interface TaskItem {
   callReason: string;
   callRemarks: string;
   callBy: string;
+  callByUserId?: string;
   calledAt: string;
   createdAt: string;
   status: TaskStatus;
@@ -219,6 +219,18 @@ export interface TaskItem {
   assignedAt?: string;
   assignedBy?: string;
   productCollectionId?: string;
+  reasonForLeaving?: string;
+}
+
+export interface DuplicateResolutionPatch {
+  onu: string;
+  fiber: string;
+  tj: string;
+  adapter: string;
+  reasonForLeaving: string;
+  lineCategory: string;
+  remarks: string;
+  openBy?: string;
 }
 
 export type MonthLockMode = 'auto' | 'locked' | 'unlocked';
@@ -292,6 +304,8 @@ export interface UserAccount {
   assignedOfficeId?: string;
 }
 
+export type ReasonDoneRule = 'allow_anytime' | 'require_second_call' | 'block_done';
+
 export interface SystemCategories {
   plans: string[];
   reasonsForLeaving: string[];
@@ -299,9 +313,14 @@ export interface SystemCategories {
   openByStaff: string[];
   callReasons: string[];
   equipmentStatuses: string[];
+  callReasonRules?: Record<string, ReasonDoneRule>;
 }
 
-export type SheetConnectionTarget = 'product_collection' | 'phone_call' | 'unified';
+export type SheetConnectionTarget =
+  | 'product_collection'
+  | 'phone_call'
+  | 'task_list'
+  | 'unified';
 
 export interface AppsScriptConnection {
   id: string;

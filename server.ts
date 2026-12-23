@@ -51,7 +51,7 @@ async function fetchGoogleAppsScript(
       headers: currentMethod === 'POST' ? { 'Content-Type': 'text/plain;charset=utf-8' } : undefined,
       body: currentBody,
       redirect: 'manual',
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(60000),
     });
 
     if (response.status >= 300 && response.status < 400) {
@@ -77,13 +77,19 @@ async function fetchGoogleAppsScript(
       const json = JSON.parse(rawText);
       return { status: response.status, data: json };
     } catch {
+      const lower = rawText.toLowerCase();
+      const looksLikeAuthOrHtml =
+        lower.includes('accounts.google.com') ||
+        lower.includes('servicelogin') ||
+        lower.includes('<!doctype html') ||
+        lower.includes('<html');
       return {
-        status: response.status,
+        status: response.ok ? 502 : response.status,
         data: {
-          ok: response.ok,
+          ok: false,
           raw: rawText.slice(0, 600),
-          error: response.ok
-            ? undefined
+          error: looksLikeAuthOrHtml
+            ? 'Google Apps Script returned an HTML login/error page instead of JSON. In Apps Script Deploy → Manage deployments, set "Who has access" to "Anyone" and deploy a new version.'
             : 'Google Apps Script returned a non-JSON response. Ensure deployment access is set to "Anyone".',
         },
       };
@@ -95,7 +101,12 @@ async function fetchGoogleAppsScript(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '15mb' }));
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'fiberflow-portal' });
@@ -122,7 +133,7 @@ async function startServer() {
       res.status(result.status >= 200 && result.status < 600 ? result.status : 502).json(result.data);
     } catch (err) {
       const message = err instanceof Error && err.name === 'TimeoutError'
-        ? 'Google Apps Script request timed out after 15 seconds.'
+        ? 'Google Apps Script request timed out after 60 seconds.'
         : 'Unable to reach Google Apps Script Web App endpoint.';
       res.status(502).json({ ok: false, error: message });
     }

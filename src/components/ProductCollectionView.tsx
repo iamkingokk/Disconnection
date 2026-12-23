@@ -1,18 +1,22 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
+  AlertTriangle,
   Building2,
   CalendarClock,
   CheckCircle2,
   ClipboardList,
   Download,
   Edit3,
+  FileSpreadsheet,
   Lock,
+  Plus,
   RefreshCw,
   Search,
   ShieldCheck,
   Trash2,
   Unlock,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -28,14 +32,24 @@ import {
   UserAccount,
 } from '../types/portal';
 import {
+  ParsedProductCollectionUpload,
+  buildUserIdMonthsIndex,
   canUserControlProductRecord,
+  createProductCollectionUploadTemplateWorkbook,
   createProductCollectionWorkbook,
+  findProductUsernameDuplicates,
+  findSameSheetDuplicateUserIds,
+  formatBangladeshMobile,
+  formatPortalDate,
+  getMonthKeyFromDate,
   getNextSerialNumber,
   getVisibleProductsForUser,
   isEquipmentPending,
   isMonthSheetLocked,
   isTurnOffReason,
+  parseProductCollectionUploadSheet,
   resolveProductOffice,
+  toHtmlDateInputValue,
 } from '../utils/portalLogic';
 
 const OFFICE_BADGE_STYLES: Record<OfficeBadgeColor, string> = {
@@ -58,6 +72,7 @@ interface ProductCollectionViewProps {
   officeRules: OfficeSequenceRule[];
   monthLocks: Record<MonthKey, MonthLockSetting>;
   pendingTaskCount: number;
+  canAdd: boolean;
   canEdit: boolean;
   canDelete: boolean;
   canUpdateOpenBy: boolean;
@@ -70,6 +85,11 @@ interface ProductCollectionViewProps {
     id: string,
     field: 'onu' | 'fiber' | 'tj' | 'adapter' | 'openBy',
     value: string
+  ) => void;
+  onBulkUploadParsed: (
+    targetMonth: MonthKey,
+    parsed: ParsedProductCollectionUpload,
+    updateSameMonthDuplicates: boolean
   ) => void;
   onSyncSheets: () => void;
   onJumpToTaskList: () => void;
@@ -113,6 +133,7 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
   officeRules,
   monthLocks,
   pendingTaskCount,
+  canAdd,
   canEdit,
   canDelete,
   canUpdateOpenBy,
@@ -122,6 +143,7 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
   onSaveRecord,
   onDeleteRecord,
   onQuickFieldChange,
+  onBulkUploadParsed,
   onSyncSheets,
   onJumpToTaskList,
   onJumpToMonthLockSettings,
@@ -139,7 +161,7 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
   const [editingRecord, setEditingRecord] = useState<ProductCollectionRecord | null>(null);
   const [formError, setFormError] = useState('');
   const [form, setForm] = useState<ProductFormState>({
-    month: selectedMonth === 'All' ? 'Dec' : selectedMonth,
+    month: selectedMonth === 'All' ? getMonthKeyFromDate() : selectedMonth,
     userName: '',
     userId: '',
     userAddress: '',
@@ -159,6 +181,18 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
     remarks: '',
     openBy: categories.openByStaff[0] ?? '',
   });
+
+  // Excel/CSV Upload modal state
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [uploadWorkbook, setUploadWorkbook] = useState<XLSX.WorkBook | null>(null);
+  const [uploadFileName, setUploadFileName] = useState('');
+  const [uploadTargetMonth, setUploadTargetMonth] = useState<MonthKey>(() =>
+    selectedMonth === 'All' ? getMonthKeyFromDate() : selectedMonth
+  );
+  const [updateSameMonthInUpload, setUpdateSameMonthInUpload] = useState(false);
+  const [uploadError, setUploadError] = useState('');
+  const [uploadFeedback, setUploadFeedback] = useState('');
+  const uploadInputRef = useRef<HTMLInputElement>(null);
 
   // Strict 3-branch isolation in Product Collection
   const accessScope = useMemo(
@@ -270,6 +304,80 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
     }).length;
   }, [filteredRecords, activeUser, roles, monthLocks]);
 
+  // Same-page duplicate User ID detection + cross-month history index
+  const sameSheetDuplicates = useMemo(
+    () =>
+      findSameSheetDuplicateUserIds(
+        scopedRecords,
+        selectedMonth === 'All' ? undefined : selectedMonth
+      ),
+    [scopedRecords, selectedMonth]
+  );
+
+  const sameSheetDuplicateKeySet = useMemo(() => {
+    const set = new Set<string>();
+    for (const grp of sameSheetDuplicates) {
+      set.add(`${grp.month}::${grp.normalizedUserId}`);
+    }
+    return set;
+  }, [sameSheetDuplicates]);
+
+  const userIdMonthsIndex = useMemo(
+    () => buildUserIdMonthsIndex(records),
+    [records]
+  );
+
+  const liveFormDuplicates = useMemo(
+    () =>
+      findProductUsernameDuplicates(
+        records,
+        form.userId,
+        form.month,
+        editingRecord?.id
+      ),
+    [records, form.userId, form.month, editingRecord?.id]
+  );
+
+  const parsedUpload: ParsedProductCollectionUpload | null = useMemo(() => {
+    if (!uploadWorkbook) return null;
+    return parseProductCollectionUploadSheet(
+      uploadWorkbook,
+      records,
+      uploadTargetMonth,
+      activeUser.name,
+      users
+    );
+  }, [uploadWorkbook, records, uploadTargetMonth, activeUser.name, users]);
+
+  const openAddModal = () => {
+    const targetM: MonthKey =
+      selectedMonth === 'All' ? getMonthKeyFromDate() : selectedMonth;
+    setEditingRecord(null);
+    setFormError('');
+    setForm({
+      month: targetM,
+      userName: '',
+      userId: '',
+      userAddress: '',
+      mobileNumber: '',
+      plan: categories.plans[0] ?? '',
+      reasonForLeaving: '',
+      reconnectMonth: MONTHS[new Date().getMonth()],
+      reconnectCallDate: '',
+      lineCategory: categories.lineCategories[0] ?? 'Fiber',
+      endDate: new Date().toISOString().slice(0, 10),
+      openingDate: '',
+      onuSerialNo: '',
+      onu: 'Pending',
+      fiber: 'Pending',
+      tj: 'Pending',
+      adapter: 'Pending',
+      remarks: '',
+      openBy: categories.openByStaff[0] ?? activeUser.name,
+    });
+    setModalOpen(true);
+  };
+
   const openEditModal = (rec: ProductCollectionRecord) => {
     const ctrl = canUserControlProductRecord(activeUser, roles, rec, monthLocks);
     if (!ctrl.allowed) return;
@@ -312,9 +420,8 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingRecord) return;
     if (!form.userName.trim() || !form.userId.trim() || !form.mobileNumber.trim()) {
-      setFormError('User Name, User ID, and Mobile Number are required.');
+      setFormError('User Name, User ID (Username), and Mobile Number are required.');
       return;
     }
     if (isTurnOffReason(form.reasonForLeaving) && !form.reconnectCallDate) {
@@ -324,51 +431,115 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
       return;
     }
 
+    const isNew = !editingRecord;
     const monthRecords = records.filter((r) => r.month === form.month);
-    const nextSl = editingRecord.slNo || getNextSerialNumber(monthRecords);
+    const nextSl = editingRecord?.slNo || getNextSerialNumber(monthRecords);
     const matchedOpenByUser = users.find(
       (u) => u.name.trim().toLowerCase() === form.openBy.trim().toLowerCase()
     );
     const turnOffActive = isTurnOffReason(form.reasonForLeaving);
 
     const record: ProductCollectionRecord = {
-      ...editingRecord,
+      ...(editingRecord ?? {
+        id: `pc-${form.month.toLowerCase()}-${Date.now()}`,
+        inputBy: activeUser.name,
+      }),
       month: form.month,
       slNo: nextSl,
       userName: form.userName.trim(),
       userId: form.userId.trim(),
       userAddress: form.userAddress.trim(),
-      mobileNumber: form.mobileNumber.trim(),
+      mobileNumber: formatBangladeshMobile(form.mobileNumber),
       plan: form.plan,
       reasonForLeaving: form.reasonForLeaving,
       reconnectMonth: turnOffActive ? form.reconnectMonth : undefined,
-      reconnectCallDate: turnOffActive ? form.reconnectCallDate : undefined,
+      reconnectCallDate: turnOffActive ? formatPortalDate(form.reconnectCallDate) : undefined,
       reconnectCallCompleted: turnOffActive
-        ? editingRecord.reconnectCallDate === form.reconnectCallDate
-          ? editingRecord.reconnectCallCompleted
+        ? editingRecord?.reconnectCallDate === formatPortalDate(form.reconnectCallDate)
+          ? editingRecord?.reconnectCallCompleted
           : false
         : undefined,
       lineCategory: form.lineCategory,
-      endDate: form.endDate,
-      openingDate: form.openingDate,
+      endDate: formatPortalDate(form.endDate),
+      openingDate: formatPortalDate(form.openingDate),
       onuSerialNo: form.onuSerialNo.trim(),
       onu: form.onu,
       fiber: form.fiber,
       tj: form.tj,
       adapter: form.adapter,
       remarks: form.remarks.trim(),
-      inputBy: editingRecord.inputBy,
+      inputBy: editingRecord ? editingRecord.inputBy : activeUser.name,
       openBy: form.openBy,
-      assignedUserId: matchedOpenByUser?.id ?? editingRecord.assignedUserId,
-      assignedUserName: form.openBy || editingRecord.assignedUserName,
+      assignedUserId: matchedOpenByUser?.id ?? editingRecord?.assignedUserId,
+      assignedUserName: form.openBy || editingRecord?.assignedUserName,
       updatedAt: new Date().toISOString(),
     };
 
-    onSaveRecord(record, false);
+    onSaveRecord(record, isNew);
     if (selectedMonth !== 'All' && selectedMonth !== form.month) {
       onSelectMonth(form.month);
     }
     setModalOpen(false);
+  };
+
+  const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadError('');
+    try {
+      const data = await file.arrayBuffer();
+      const workbook = XLSX.read(data);
+      setUploadWorkbook(workbook);
+      setUploadFileName(file.name);
+      setUploadTargetMonth(
+        selectedMonth === 'All' ? getMonthKeyFromDate() : selectedMonth
+      );
+      setUpdateSameMonthInUpload(false);
+      setUploadModalOpen(true);
+    } catch {
+      setUploadError(
+        'Could not read file. Upload a valid .xlsx, .xls, or .csv Product Collection sheet.'
+      );
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleConfirmUpload = () => {
+    if (!parsedUpload) return;
+    onBulkUploadParsed(uploadTargetMonth, parsedUpload, updateSameMonthInUpload);
+
+    const summaryParts = [
+      `${uploadTargetMonth} sheet: ${parsedUpload.cleanImports.length} new imported`,
+    ];
+    if (parsedUpload.sameMonthDuplicates.length > 0) {
+      summaryParts.push(
+        updateSameMonthInUpload
+          ? `${parsedUpload.sameMonthDuplicates.length} existing ${uploadTargetMonth} updated`
+          : `${parsedUpload.sameMonthDuplicates.length} same-sheet duplicate(s) blocked`
+      );
+    }
+    if (parsedUpload.otherMonthConflicts.length > 0) {
+      summaryParts.push(
+        `${parsedUpload.otherMonthConflicts.length} previous-month match(es) queued for choice`
+      );
+    }
+    if (parsedUpload.inFileDuplicateUserIds.length > 0) {
+      summaryParts.push(
+        `${parsedUpload.inFileDuplicateUserIds.length} in-file duplicate(s) skipped`
+      );
+    }
+    setUploadFeedback(summaryParts.join(' · '));
+    setUploadModalOpen(false);
+    setUploadWorkbook(null);
+    setUploadFileName('');
+  };
+
+  const handleDownloadUploadTemplate = () => {
+    const m: MonthKey =
+      selectedMonth === 'All' ? getMonthKeyFromDate() : selectedMonth;
+    const wb = createProductCollectionUploadTemplateWorkbook(m);
+    XLSX.writeFile(wb, `Product_Collection_Template_${m}.xlsx`);
   };
 
   const handleExportExcel = () => {
@@ -399,6 +570,38 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
+          <input
+            ref={uploadInputRef}
+            type="file"
+            accept=".xlsx,.xls,.csv"
+            onChange={handleUploadFile}
+            className="hidden"
+          />
+          {(canAdd || canEdit) && (
+            <button
+              type="button"
+              onClick={() => {
+                setUploadTargetMonth(
+                  selectedMonth === 'All' ? getMonthKeyFromDate() : selectedMonth
+                );
+                setUploadModalOpen(true);
+              }}
+              className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/80 hover:bg-white border border-blue-200/80 rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5 text-[#0071e3]" />
+              Upload Sheet
+            </button>
+          )}
+          {canAdd && (
+            <button
+              type="button"
+              onClick={openAddModal}
+              className="px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white/85 hover:bg-white border border-blue-200/80 rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 text-[#0071e3]" />
+              Add Entry
+            </button>
+          )}
           {canSync && (
             <button
               type="button"
@@ -436,72 +639,113 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
         </div>
       </div>
 
-      {/* Strict 3-Branch Office Filter Bar */}
-      <div className="glass-panel rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2">
-        <div
-          role="tablist"
-          aria-label="Filter product collection by branch office"
-          className="flex flex-wrap items-center gap-1.5"
-        >
-          {(accessScope.canViewAllOffices || visibleOfficeRules.length > 1) && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={officeFilter === 'All'}
-              onClick={() => setOfficeFilter('All')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                officeFilter === 'All'
-                  ? 'bg-[#0071e3] text-white shadow-xs'
-                  : 'bg-white/75 text-slate-700 hover:bg-blue-50 border border-slate-200/70'
-              }`}
-            >
-              <Building2 className="w-3.5 h-3.5" />
-              {accessScope.canViewAllOffices
-                ? `All Offices (${scopedRecords.length})`
-                : `My Offices (${scopedRecords.length})`}
-            </button>
-          )}
+      {uploadFeedback && (
+        <div className="glass-panel rounded-2xl px-4 py-3 flex items-center justify-between gap-3 text-xs bg-blue-50/75 border border-blue-200/80 text-slate-800">
+          <span className="font-medium">{uploadFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setUploadFeedback('')}
+            aria-label="Dismiss upload summary"
+            className="text-slate-400 hover:text-slate-700 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
-          {visibleOfficeRules.map((rule) => {
-            const cnt = officeCounts.get(rule.id) ?? 0;
-            const isSelected = officeFilter === rule.id;
-            return (
+      {/* Same-Sheet Duplicate User ID Alert Banner */}
+      {sameSheetDuplicates.length > 0 && (
+        <div
+          role="alert"
+          className="glass-panel rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs bg-rose-50/85 border border-rose-200/85 text-rose-950"
+        >
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5 sm:mt-0" />
+            <div className="min-w-0">
+              <p className="font-semibold">
+                Same-Sheet Duplicate User ID Detected ({sameSheetDuplicates.length})
+              </p>
+              <p className="text-[11px] text-rose-800 mt-0.5">
+                {sameSheetDuplicates
+                  .slice(0, 5)
+                  .map(
+                    (g) =>
+                      `@${g.displayUserId} (${g.records.length}x in ${g.month})`
+                  )
+                  .join(' · ')}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Office Filter Bar (shown only when office rules exist) */}
+      {visibleOfficeRules.length > 0 && (
+        <div className="glass-panel rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="tablist"
+            aria-label="Filter product collection by branch office"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {(accessScope.canViewAllOffices || visibleOfficeRules.length > 1) && (
               <button
-                key={rule.id}
                 type="button"
                 role="tab"
-                aria-selected={isSelected}
-                onClick={() => setOfficeFilter(rule.id)}
+                aria-selected={officeFilter === 'All'}
+                onClick={() => setOfficeFilter('All')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                  isSelected
+                  officeFilter === 'All'
                     ? 'bg-[#0071e3] text-white shadow-xs'
                     : 'bg-white/75 text-slate-700 hover:bg-blue-50 border border-slate-200/70'
                 }`}
               >
-                <Building2 className="w-3.5 h-3.5 opacity-80" />
-                <span>{rule.officeName}</span>
-                <span
-                  className={`font-mono text-[11px] tabular-nums px-1.5 rounded-full ${
+                <Building2 className="w-3.5 h-3.5" />
+                {accessScope.canViewAllOffices
+                  ? `All Offices (${scopedRecords.length})`
+                  : `My Offices (${scopedRecords.length})`}
+              </button>
+            )}
+
+            {visibleOfficeRules.map((rule) => {
+              const cnt = officeCounts.get(rule.id) ?? 0;
+              const isSelected = officeFilter === rule.id;
+              return (
+                <button
+                  key={rule.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setOfficeFilter(rule.id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
                     isSelected
-                      ? 'bg-white/25 text-white'
-                      : 'bg-blue-50 text-[#0071e3]'
+                      ? 'bg-[#0071e3] text-white shadow-xs'
+                      : 'bg-white/75 text-slate-700 hover:bg-blue-50 border border-slate-200/70'
                   }`}
                 >
-                  {cnt}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                  <Building2 className="w-3.5 h-3.5 opacity-80" />
+                  <span>{rule.officeName}</span>
+                  <span
+                    className={`font-mono text-[11px] tabular-nums px-1.5 rounded-full ${
+                      isSelected
+                        ? 'bg-white/25 text-white'
+                        : 'bg-blue-50 text-[#0071e3]'
+                    }`}
+                  >
+                    {cnt}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
 
-        {accessScope.isRestrictedToAssignedOffices &&
-          visibleOfficeRules.length > 0 && (
+          {accessScope.isRestrictedToAssignedOffices && (
             <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-semibold bg-emerald-50/90 text-emerald-800 border border-emerald-200/80 whitespace-nowrap">
               <Lock className="w-3 h-3" />
               Assigned Office Only
             </span>
           )}
-      </div>
+        </div>
+      )}
 
       {/* Separate Jan - Dec Sheet Selector with 1-31 Lock Badges */}
       <div
@@ -702,7 +946,9 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                 {selectedMonth === 'All' && (
                   <th className="py-3 px-3 whitespace-nowrap">Month</th>
                 )}
-                <th className="py-3 px-3 whitespace-nowrap">Office</th>
+                {officeRules.length > 0 && (
+                  <th className="py-3 px-3 whitespace-nowrap">Office</th>
+                )}
                 {PRODUCT_COLLECTION_HEADERS.map((header) => (
                   <th key={header} className="py-3 px-3 whitespace-nowrap">
                     {header}
@@ -717,7 +963,11 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
               {filteredRecords.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={PRODUCT_COLLECTION_HEADERS.length + 3}
+                    colSpan={
+                      PRODUCT_COLLECTION_HEADERS.length +
+                      (selectedMonth === 'All' ? 2 : 1) +
+                      (officeRules.length > 0 ? 1 : 0)
+                    }
                     className="py-12 px-6 text-center"
                   >
                     <p className="text-sm font-semibold text-slate-700">
@@ -751,11 +1001,20 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                   const canRowDelete =
                     canDelete && !rowControl.lockInfo.locked;
 
+                  const isSameSheetDup = sameSheetDuplicateKeySet.has(
+                    `${row.month}::${row.userId.trim().toLowerCase()}`
+                  );
+                  const otherMonths = (
+                    userIdMonthsIndex.get(row.userId.trim().toLowerCase()) ?? []
+                  ).filter((m) => m !== row.month);
+
                   return (
                   <tr
                     key={row.id}
                     className={`transition-colors align-middle ${
-                      rowControl.lockInfo.locked && !rowControl.allowed
+                      isSameSheetDup
+                        ? 'bg-rose-50/55 hover:bg-rose-50/80'
+                        : rowControl.lockInfo.locked && !rowControl.allowed
                         ? 'bg-slate-50/40 text-slate-500'
                         : 'hover:bg-blue-50/45'
                     }`}
@@ -770,22 +1029,24 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                         </span>
                       </td>
                     )}
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      {(() => {
-                        const rowOffice = resolveProductOffice(row, officeRules);
-                        return rowOffice ? (
-                          <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${OFFICE_BADGE_STYLES[rowOffice.color]}`}
-                          >
-                            {rowOffice.officeName}
-                          </span>
-                        ) : (
-                          <span className="text-[11px] text-slate-400">
-                            {row.officeName || '—'}
-                          </span>
-                        );
-                      })()}
-                    </td>
+                    {officeRules.length > 0 && (
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        {(() => {
+                          const rowOffice = resolveProductOffice(row, officeRules);
+                          return rowOffice ? (
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${OFFICE_BADGE_STYLES[rowOffice.color]}`}
+                            >
+                              {rowOffice.officeName}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">
+                              {row.officeName || '—'}
+                            </span>
+                          );
+                        })()}
+                      </td>
+                    )}
                     <td className="py-2.5 px-3 font-mono tabular-nums text-slate-500">
                       {row.slNo}
                     </td>
@@ -800,7 +1061,27 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                       </div>
                     </td>
                     <td className="py-2.5 px-3 font-mono text-slate-700 whitespace-nowrap">
-                      {row.userId}
+                      <div className="flex flex-col gap-0.5">
+                        <span className="font-medium">{row.userId}</span>
+                        {isSameSheetDup && (
+                          <span className="inline-flex items-center gap-1 w-fit px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-rose-100 text-rose-800">
+                            Duplicate in {row.month}
+                          </span>
+                        )}
+                        {otherMonths.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectMonth(otherMonths[0]);
+                              setSearch(row.userId);
+                            }}
+                            title={`Click to view ${row.userId} in ${otherMonths.join(', ')}`}
+                            className="inline-flex items-center gap-1 w-fit px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-amber-100/90 text-amber-900 hover:bg-amber-200 cursor-pointer"
+                          >
+                            Also in {otherMonths.join(', ')}
+                          </button>
+                        )}
+                      </div>
                     </td>
                     <td
                       className="py-2.5 px-3 text-slate-600 max-w-[200px] truncate"
@@ -853,11 +1134,11 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                         <span className="text-amber-600 italic">Pending entry</span>
                       )}
                     </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                      {row.endDate || '—'}
+                    <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                      {formatPortalDate(row.endDate) || '—'}
                     </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                      {row.openingDate || '—'}
+                    <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                      {formatPortalDate(row.openingDate) || '—'}
                     </td>
                     <td className="py-2.5 px-3 font-mono text-slate-700 whitespace-nowrap">
                       {row.onuSerialNo || '—'}
@@ -1023,11 +1304,55 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                 </div>
               )}
 
+              {/* Live Duplicate Username Check inside Modal */}
+              {liveFormDuplicates.sameMonthMatch && (
+                <div
+                  role="alert"
+                  className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-2.5 text-xs text-rose-900"
+                >
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold">
+                      Duplicate Username in {form.month} Sheet: @{liveFormDuplicates.sameMonthMatch.userId}
+                    </p>
+                    <p className="text-[11px] text-rose-700 mt-0.5">
+                      Already on {form.month} S/L #{liveFormDuplicates.sameMonthMatch.slNo} ({liveFormDuplicates.sameMonthMatch.userName}). Saving will prompt to update the existing row instead of duplicating.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {!liveFormDuplicates.sameMonthMatch &&
+                liveFormDuplicates.otherMonthMatches.length > 0 && (
+                  <div
+                    role="status"
+                    className="px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-2.5 text-xs text-amber-950"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-semibold">
+                        Previous Work Found in{' '}
+                        {liveFormDuplicates.otherMonthMatches
+                          .map((m) => m.month)
+                          .join(', ')}{' '}
+                        Sheet for @{form.userId.trim()}
+                      </p>
+                      <p className="text-[11px] text-amber-800 mt-0.5">
+                        Saving will ask whether to update in {form.month} or update the existing{' '}
+                        {liveFormDuplicates.otherMonthMatches
+                          .map((m) => m.month)
+                          .join(', ')}{' '}
+                        record.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
               {/* Section 1: Auto-Entered up to Plan */}
               <div className="rounded-2xl bg-blue-50/55 border border-blue-100 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-[11px] font-bold uppercase tracking-wider text-[#0071e3]">
-                    1. Subscriber Identity &amp; Plan (Auto-Filled up to Plan from Task)
+                    1. Subscriber Identity &amp; Plan
                   </p>
                   {editingRecord?.fromTaskAutoFilled && (
                     <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-white text-[#0071e3] border border-blue-200/70">
@@ -1041,12 +1366,28 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                     <label className="block text-xs font-medium text-slate-700 mb-1">
                       Month Sheet
                     </label>
-                    <input
-                      type="text"
-                      readOnly
-                      value={form.month}
-                      className="w-full px-3 py-2 text-xs rounded-xl bg-slate-100/90 border border-slate-200/80 text-slate-600 cursor-not-allowed font-semibold"
-                    />
+                    {editingRecord ? (
+                      <input
+                        type="text"
+                        readOnly
+                        value={form.month}
+                        className="w-full px-3 py-2 text-xs rounded-xl bg-slate-100/90 border border-slate-200/80 text-slate-600 cursor-not-allowed font-semibold"
+                      />
+                    ) : (
+                      <select
+                        value={form.month}
+                        onChange={(e) =>
+                          setForm({ ...form, month: e.target.value as MonthKey })
+                        }
+                        className="glass-input w-full px-3 py-2 text-xs rounded-xl font-semibold"
+                      >
+                        {MONTHS.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -1067,7 +1408,7 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      User ID
+                      User ID (Unique Username)
                     </label>
                     <input
                       type="text"
@@ -1075,9 +1416,12 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                       readOnly={Boolean(editingRecord?.fromTaskAutoFilled)}
                       value={form.userId}
                       onChange={(e) => setForm({ ...form, userId: e.target.value })}
+                      placeholder="e.g. ff_hasib01"
                       className={`w-full px-3 py-2 text-xs rounded-xl font-mono ${
                         editingRecord?.fromTaskAutoFilled
                           ? 'bg-slate-100/90 border border-slate-200/80 text-slate-600 cursor-not-allowed'
+                          : liveFormDuplicates.sameMonthMatch
+                          ? 'glass-input border-rose-400 bg-rose-50/40'
                           : 'glass-input'
                       }`}
                     />
@@ -1240,7 +1584,7 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                         <input
                           type="date"
                           required
-                          value={form.reconnectCallDate}
+                          value={toHtmlDateInputValue(form.reconnectCallDate)}
                           onChange={(e) => {
                             const val = e.target.value;
                             const d = val ? new Date(val) : null;
@@ -1268,7 +1612,7 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                   </label>
                   <input
                     type="date"
-                    value={form.endDate}
+                    value={toHtmlDateInputValue(form.endDate)}
                     onChange={(e) => setForm({ ...form, endDate: e.target.value })}
                     className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
                   />
@@ -1279,7 +1623,7 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                   </label>
                   <input
                     type="date"
-                    value={form.openingDate}
+                    value={toHtmlDateInputValue(form.openingDate)}
                     onChange={(e) =>
                       setForm({ ...form, openingDate: e.target.value })
                     }
@@ -1392,6 +1736,204 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Product Collection Sheet Upload Modal */}
+      {uploadModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Upload Product Collection Sheet"
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="glass-popover w-full max-w-3xl max-h-[90vh] rounded-3xl overflow-hidden flex flex-col">
+            <div className="px-6 py-4 border-b border-slate-200/70 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="h-9 w-9 rounded-xl bg-blue-50 text-[#0071e3] flex items-center justify-center">
+                  <FileSpreadsheet className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="font-display text-lg font-bold text-slate-900">
+                    Upload Product Collection Sheet ({uploadTargetMonth})
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Blocks duplicate User IDs on the same sheet &amp; pops up a choice if a user worked in another month
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setUploadModalOpen(false);
+                  setUploadWorkbook(null);
+                  setUploadError('');
+                }}
+                aria-label="Close product upload dialog"
+                className="p-2 rounded-full text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto portal-scroll space-y-5">
+              {/* Target Month & File Picker */}
+              <div className="rounded-2xl border-2 border-dashed border-blue-200 bg-blue-50/40 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-2">
+                  <p className="text-sm font-semibold text-slate-900">
+                    {uploadFileName
+                      ? `Loaded: ${uploadFileName}`
+                      : 'Select Excel (.xlsx / .xls) or CSV Product Collection file'}
+                  </p>
+                  <p className="text-[11px] font-medium text-[#0071e3]">
+                    Duplicate detection keys strictly by User ID / Username — shared Cust IDs are allowed.
+                  </p>
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="text-slate-600 font-medium">Target Month Sheet:</span>
+                    <select
+                      aria-label="Target month sheet for upload"
+                      value={uploadTargetMonth}
+                      onChange={(e) =>
+                        setUploadTargetMonth(e.target.value as MonthKey)
+                      }
+                      className="glass-input px-2.5 py-1 text-xs rounded-lg font-semibold"
+                    >
+                      {MONTHS.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleDownloadUploadTemplate}
+                    className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-blue-200/80 rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Excel Template
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => uploadInputRef.current?.click()}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    {uploadFileName ? 'Choose Another File' : 'Browse File'}
+                  </button>
+                </div>
+              </div>
+
+              {uploadError && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-rose-700 font-medium">
+                  {uploadError}
+                </div>
+              )}
+
+              {parsedUpload && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div className="rounded-xl bg-emerald-50/80 border border-emerald-200/70 px-3.5 py-2.5">
+                      <p className="text-emerald-700 font-medium">Clean New Rows</p>
+                      <p className="font-display text-xl font-bold text-emerald-800 tabular-nums mt-0.5">
+                        {parsedUpload.cleanImports.length}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-rose-50/80 border border-rose-200/70 px-3.5 py-2.5">
+                      <p className="text-rose-700 font-medium">
+                        Same-Sheet ({uploadTargetMonth})
+                      </p>
+                      <p className="font-display text-xl font-bold text-rose-800 tabular-nums mt-0.5">
+                        {parsedUpload.sameMonthDuplicates.length}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-amber-50/80 border border-amber-200/70 px-3.5 py-2.5">
+                      <p className="text-amber-700 font-medium">Other Months Found</p>
+                      <p className="font-display text-xl font-bold text-amber-800 tabular-nums mt-0.5">
+                        {parsedUpload.otherMonthConflicts.length}
+                      </p>
+                    </div>
+                    <div className="rounded-xl bg-slate-50 border border-slate-200/70 px-3.5 py-2.5">
+                      <p className="text-slate-600 font-medium">In-File Duplicates</p>
+                      <p className="font-display text-xl font-bold text-slate-800 tabular-nums mt-0.5">
+                        {parsedUpload.inFileDuplicateUserIds.length}
+                      </p>
+                    </div>
+                  </div>
+
+                  {parsedUpload.sameMonthDuplicates.length > 0 && (
+                    <div className="rounded-xl bg-rose-50/80 border border-rose-200/80 px-4 py-3 text-xs text-rose-900 space-y-2">
+                      <p className="font-semibold">
+                        Already in {uploadTargetMonth} Sheet ({parsedUpload.sameMonthDuplicates.length}):{' '}
+                        <span className="font-mono font-normal">
+                          {parsedUpload.sameMonthDuplicates
+                            .slice(0, 8)
+                            .map((d) => d.incoming.userId)
+                            .join(', ')}
+                        </span>
+                      </p>
+                      <label className="inline-flex items-center gap-2 cursor-pointer text-[11px] font-medium">
+                        <input
+                          type="checkbox"
+                          checked={updateSameMonthInUpload}
+                          onChange={(e) => setUpdateSameMonthInUpload(e.target.checked)}
+                          className="rounded border-rose-300 text-[#0071e3] focus:ring-[#0071e3]"
+                        />
+                        Update existing {uploadTargetMonth} records instead of blocking &amp; skipping them (never creates duplicate rows)
+                      </label>
+                    </div>
+                  )}
+
+                  {parsedUpload.otherMonthConflicts.length > 0 && (
+                    <div className="rounded-xl bg-amber-50/80 border border-amber-200/80 px-4 py-3 text-xs text-amber-900">
+                      <p className="font-semibold">
+                        Worked in Another Month Earlier ({parsedUpload.otherMonthConflicts.length}) — Popup will ask per user:
+                      </p>
+                      <p className="text-[11px] text-amber-800 mt-1">
+                        {parsedUpload.otherMonthConflicts
+                          .slice(0, 6)
+                          .map(
+                            (c) =>
+                              `@${c.incoming.userId} (in ${c.otherMonthMatches
+                                .map((m) => m.month)
+                                .join(', ')})`
+                          )
+                          .join(' · ')}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="pt-3 border-t border-slate-200/70 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUploadModalOpen(false);
+                    setUploadWorkbook(null);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    !parsedUpload ||
+                    (parsedUpload.cleanImports.length === 0 &&
+                      parsedUpload.sameMonthDuplicates.length === 0 &&
+                      parsedUpload.otherMonthConflicts.length === 0)
+                  }
+                  onClick={handleConfirmUpload}
+                  className="px-5 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl shadow-sm cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  Import &amp; Check Duplicates
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

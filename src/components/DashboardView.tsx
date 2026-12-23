@@ -55,7 +55,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             Jan–Dec equipment recovery backlog, subscriber churn insights, and call desk status
             <span className="mx-2 text-slate-300" aria-hidden="true">·</span>
             <span className="font-mono text-xs tabular-nums text-slate-500">
-              {connectedCount}/{connections.length} Sheets connected
+              {connectedCount > 0 ? 'Google Sheet connected' : 'Google Sheet not connected'}
             </span>
           </p>
         </div>
@@ -72,7 +72,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             onClick={onJumpToSettings}
             className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Configure Sheet APIs
+            Configure Google Sheet
           </button>
         </div>
       </div>

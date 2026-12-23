@@ -3,6 +3,7 @@ import { Bell, X } from 'lucide-react';
 import {
   AppsScriptConnection,
   CallLogEntry,
+  DuplicateResolutionPatch,
   MONTHS,
   MonthKey,
   MonthLockSetting,
@@ -32,19 +33,28 @@ import {
   SEED_TASKS,
 } from './data/seedData';
 import {
+  ParsedProductCollectionUpload,
+  applyDuplicatePatchToProductRecord,
   buildProductRecordFromTask,
   buildTaskFromPhoneCall,
   canUserControlProductRecord,
   computeActiveAlertsForUser,
   createDefaultMonthLocks,
+  evaluateMarkDoneForReason,
+  findProductUsernameDuplicates,
+  formatBangladeshMobile,
+  formatPortalDate,
+  formatPortalDateTime,
   getMonthKeyFromDate,
+  getNextSerialNumber,
   getVisibleTasksForUser,
   hasPermission,
   isFollowUpReason,
   isNoResponseReason,
   isTurnOffReason,
   isValidAppsScriptUrl,
-  resolveOfficeByCustId,
+  mergeProductIntoExisting,
+  mergeTaskIntoProductRecord,
 } from './utils/portalLogic';
 import {
   WebPushPermissionState,
@@ -62,9 +72,10 @@ import {
   syncProductRecordToSheet,
   syncTaskRecordToSheet,
   testAppsScriptConnection,
+  upsertPhoneCallsBatch,
+  upsertProductsBatch,
 } from './services/appsScriptApi';
 import { SideNav } from './components/SideNav';
-import { LiveAlertsBanner } from './components/LiveAlertsBanner';
 import { DashboardView } from './components/DashboardView';
 import { ProductCollectionView } from './components/ProductCollectionView';
 import { PhoneCallView } from './components/PhoneCallView';
@@ -72,6 +83,21 @@ import { TaskListView } from './components/TaskListView';
 import { CallReportView } from './components/CallReportView';
 import { GoogleSheetApiView } from './components/GoogleSheetApiView';
 import { SettingsTab, SettingsView } from './components/SettingsView';
+import {
+  ProductDuplicateConflictItem,
+  ProductDuplicateModal,
+} from './components/ProductDuplicateModal';
+
+type PendingProductConflict = ProductDuplicateConflictItem & {
+  taskPayload?: {
+    task: TaskItem;
+    assignedUser: UserAccount;
+  };
+  productPayload?: {
+    record: ProductCollectionRecord;
+    isNew: boolean;
+  };
+};
 
 const STORAGE_KEY = 'fiberflow_portal_state_v4';
 
@@ -89,18 +115,87 @@ interface PersistedState {
   activeUserId: string;
   connections: AppsScriptConnection[];
   notifications: NotificationItem[];
+  mockDataPurged?: boolean;
 }
 
+const LEGACY_MOCK_PRODUCT_IDS = new Set([
+  'pc-jan-1',
+  'pc-jan-2',
+  'pc-feb-1',
+  'pc-feb-2',
+  'pc-mar-1',
+  'pc-mar-2',
+  'pc-mar-3',
+  'pc-apr-1',
+  'pc-may-1',
+  'pc-may-2',
+  'pc-jun-1',
+  'pc-jul-1',
+  'pc-aug-1',
+  'pc-sep-1',
+  'pc-oct-1',
+  'pc-nov-1',
+  'pc-dec-1',
+  'pc-dec-2',
+]);
+const LEGACY_MOCK_PHONE_CALL_IDS = new Set([
+  'call-1',
+  'call-2',
+  'call-3',
+  'call-4',
+  'call-5',
+  'call-6',
+]);
+const LEGACY_MOCK_TASK_IDS = new Set(['task-seed-1']);
+const LEGACY_MOCK_CALL_LOG_IDS = new Set([
+  'clog-1',
+  'clog-2',
+  'clog-3',
+  'clog-4',
+  'clog-5',
+  'clog-6',
+]);
+const LEGACY_MOCK_NOTIFICATION_IDS = new Set([
+  'notif-1',
+  'notif-2',
+  'notif-3',
+  'notif-4',
+]);
+
 function formatNotifCallDate(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return formatPortalDateTime(iso);
+}
+
+const REMOVED_OFFICE_IDS = new Set([
+  'office-sonadanga',
+  'office-gollamari',
+  'office-boyra',
+]);
+
+const REMOVED_OFFICE_NAMES = new Set([
+  'sonadanga office',
+  'gollamari office',
+  'boyra office',
+]);
+
+function stripRemovedOfficeMeta<T extends { officeId?: string; officeName?: string }>(
+  item: T
+): T {
+  const hasRemovedId = item.officeId && REMOVED_OFFICE_IDS.has(item.officeId);
+  const hasRemovedName =
+    item.officeName && REMOVED_OFFICE_NAMES.has(item.officeName.toLowerCase());
+  if (!hasRemovedId && !hasRemovedName) return item;
+  const copy = { ...item };
+  delete copy.officeId;
+  delete copy.officeName;
+  return copy;
+}
+
+function sanitizeDept(dept: string): string {
+  return dept
+    .replace(/\b(Sonadanga|Gollamari|Boyra)\s*/gi, '')
+    .replace(/\bBranch\b/gi, 'Operations')
+    .trim() || 'Operations';
 }
 
 function loadInitialState(): PersistedState {
@@ -112,49 +207,136 @@ function loadInitialState(): PersistedState {
         ...createDefaultMonthLocks(),
         ...(parsed.monthLocks ?? {}),
       };
+      const shouldPurgeMock = !parsed.mockDataPurged;
+      const rawProducts = Array.isArray(parsed.products)
+        ? parsed.products.map(stripRemovedOfficeMeta)
+        : SEED_PRODUCTS;
+      const rawPhoneCalls = Array.isArray(parsed.phoneCalls)
+        ? parsed.phoneCalls
+        : SEED_PHONE_CALLS;
+      const rawTasks = Array.isArray(parsed.tasks)
+        ? parsed.tasks.map(stripRemovedOfficeMeta)
+        : SEED_TASKS;
+      const rawCallLogs = Array.isArray(parsed.callLogs)
+        ? parsed.callLogs
+        : SEED_CALL_LOGS;
+      const rawNotifications = Array.isArray(parsed.notifications)
+        ? parsed.notifications
+        : SEED_NOTIFICATIONS;
+
+      const loadedProducts = shouldPurgeMock
+        ? rawProducts.filter(
+            (p) =>
+              !LEGACY_MOCK_PRODUCT_IDS.has(p.id) &&
+              !(p.taskId && LEGACY_MOCK_TASK_IDS.has(p.taskId))
+          )
+        : rawProducts;
+      const loadedPhoneCalls = shouldPurgeMock
+        ? rawPhoneCalls.filter((c) => !LEGACY_MOCK_PHONE_CALL_IDS.has(c.id))
+        : rawPhoneCalls;
+      const loadedTasks = shouldPurgeMock
+        ? rawTasks.filter(
+            (t) =>
+              !LEGACY_MOCK_TASK_IDS.has(t.id) &&
+              !LEGACY_MOCK_PHONE_CALL_IDS.has(t.phoneCallId)
+          )
+        : rawTasks;
+      const loadedCallLogs = shouldPurgeMock
+        ? rawCallLogs.filter(
+            (l) =>
+              !LEGACY_MOCK_CALL_LOG_IDS.has(l.id) &&
+              !LEGACY_MOCK_PHONE_CALL_IDS.has(l.phoneCallId)
+          )
+        : rawCallLogs;
+      const loadedNotifications = shouldPurgeMock
+        ? rawNotifications.filter((n) => !LEGACY_MOCK_NOTIFICATION_IDS.has(n.id))
+        : rawNotifications;
+
+      const loadedUsers =
+        Array.isArray(parsed.users) && parsed.users.length > 0
+          ? parsed.users.map((u) => {
+              const { assignedOfficeId: _removed, ...rest } = u;
+              return { ...rest, department: sanitizeDept(rest.department) };
+            })
+          : DEFAULT_USERS;
       return {
-        products: Array.isArray(parsed.products) ? parsed.products : SEED_PRODUCTS,
-        phoneCalls: Array.isArray(parsed.phoneCalls)
-          ? parsed.phoneCalls
-          : SEED_PHONE_CALLS,
-        tasks: Array.isArray(parsed.tasks) ? parsed.tasks : SEED_TASKS,
-        callLogs: Array.isArray(parsed.callLogs) ? parsed.callLogs : SEED_CALL_LOGS,
+        products: loadedProducts,
+        phoneCalls: loadedPhoneCalls,
+        tasks: loadedTasks,
+        callLogs: loadedCallLogs,
         monthLocks: mergedLocks,
-        officeRules:
-          Array.isArray(parsed.officeRules) && parsed.officeRules.length > 0
-            ? parsed.officeRules
-            : DEFAULT_OFFICE_SEQUENCES,
+        officeRules: [],
         webPushEnabled:
           typeof parsed.webPushEnabled === 'boolean' ? parsed.webPushEnabled : true,
         categories: parsed.categories
-          ? { ...DEFAULT_CATEGORIES, ...parsed.categories }
+          ? {
+              ...DEFAULT_CATEGORIES,
+              ...parsed.categories,
+              callReasonRules: {
+                ...(DEFAULT_CATEGORIES.callReasonRules ?? {}),
+                ...(parsed.categories.callReasonRules ?? {}),
+              },
+            }
           : DEFAULT_CATEGORIES,
         roles:
           Array.isArray(parsed.roles) && parsed.roles.length > 0
             ? parsed.roles
             : DEFAULT_ROLES,
-        users:
-          Array.isArray(parsed.users) && parsed.users.length > 0
-            ? parsed.users
-            : DEFAULT_USERS,
+        users: loadedUsers,
         activeUserId: parsed.activeUserId || DEFAULT_USERS[0].id,
-        connections:
-          Array.isArray(parsed.connections) && parsed.connections.length > 0
-            ? parsed.connections
-            : DEFAULT_CONNECTIONS,
-        notifications: Array.isArray(parsed.notifications)
-          ? parsed.notifications
-          : SEED_NOTIFICATIONS,
+        connections: (() => {
+          if (!Array.isArray(parsed.connections) || parsed.connections.length === 0) {
+            return DEFAULT_CONNECTIONS;
+          }
+          const isLegacyMultiDefaults = parsed.connections.every(
+            (c) =>
+              c.id === 'conn-product' ||
+              c.id === 'conn-phone' ||
+              c.id === 'conn-task'
+          );
+          if (isLegacyMultiDefaults) {
+            const configured =
+              parsed.connections.find(
+                (c) => c.status === 'connected' && c.webAppUrl?.trim()
+              ) ?? parsed.connections.find((c) => c.webAppUrl?.trim());
+            if (!configured) {
+              return DEFAULT_CONNECTIONS;
+            }
+            return [
+              {
+                ...DEFAULT_CONNECTIONS[0],
+                webAppUrl: configured.webAppUrl.trim(),
+                status: configured.status,
+                lastSyncedAt: configured.lastSyncedAt,
+                lastMessage: configured.lastMessage,
+                autoSync: configured.autoSync,
+              },
+            ];
+          }
+          if (parsed.connections.length === 1) {
+            const single = parsed.connections[0];
+            return [
+              {
+                ...DEFAULT_CONNECTIONS[0],
+                ...single,
+                target: 'unified',
+              },
+            ];
+          }
+          return parsed.connections;
+        })(),
+        notifications: loadedNotifications,
+        mockDataPurged: true,
       };
     }
   } catch {
-    // Fallback to clean seed state if storage is unavailable or corrupted
+    // Fallback to clean empty live state if storage is unavailable or corrupted
   }
   return {
-    products: SEED_PRODUCTS,
-    phoneCalls: SEED_PHONE_CALLS,
-    tasks: SEED_TASKS,
-    callLogs: SEED_CALL_LOGS,
+    products: [],
+    phoneCalls: [],
+    tasks: [],
+    callLogs: [],
     monthLocks: DEFAULT_MONTH_LOCKS,
     officeRules: DEFAULT_OFFICE_SEQUENCES,
     webPushEnabled: true,
@@ -163,7 +345,8 @@ function loadInitialState(): PersistedState {
     users: DEFAULT_USERS,
     activeUserId: DEFAULT_USERS[0].id,
     connections: DEFAULT_CONNECTIONS,
-    notifications: SEED_NOTIFICATIONS,
+    notifications: [],
+    mockDataPurged: true,
   };
 }
 
@@ -182,6 +365,9 @@ export default function App() {
   const [externalEditProductId, setExternalEditProductId] = useState<string | null>(
     null
   );
+  const [productConflictQueue, setProductConflictQueue] = useState<
+    PendingProductConflict[]
+  >([]);
   const [webPushPermission, setWebPushPermission] =
     useState<WebPushPermissionState>(() => getWebPushPermission());
   const [liveToast, setLiveToast] = useState<{ title: string; detail: string } | null>(
@@ -321,45 +507,43 @@ export default function App() {
     );
   };
 
-  // Stage 3: Product Collection handlers (enforcing 1-31 Month Lock & assigned-user control)
-  const handleSaveProduct = (record: ProductCollectionRecord, isNew: boolean) => {
-    if (!isNew) {
-      const existing = state.products.find((p) => p.id === record.id);
-      if (existing) {
-        const ctrl = canUserControlProductRecord(
-          activeUser,
-          state.roles,
-          existing,
-          state.monthLocks
-        );
-        if (!ctrl.allowed) {
-          setLiveToast({
-            title: `${existing.month} Sheet Locked`,
-            detail: ctrl.reason,
-          });
-          return;
-        }
-      }
-    }
-
+  // Stage 3: Product Collection commit + duplicate/cross-month check handlers
+  const commitProductRecord = (
+    record: ProductCollectionRecord,
+    isNew: boolean,
+    removedTask?: TaskItem,
+    customTitle?: string,
+    customDetail?: string
+  ) => {
     setState((prev) => ({
       ...prev,
       products: isNew
         ? [...prev.products, record]
         : prev.products.map((p) => (p.id === record.id ? record : p)),
+      tasks: removedTask
+        ? prev.tasks.filter((t) => t.id !== removedTask.id)
+        : prev.tasks,
     }));
+
     const turnOffScheduleNote =
       isTurnOffReason(record.reasonForLeaving) && record.reconnectMonth
         ? ` · Turn Off Reconnect Call scheduled: ${record.reconnectMonth}${
             record.reconnectCallDate ? ` (${record.reconnectCallDate})` : ''
           }`
         : '';
+
     pushNotification(
       'product_collection',
-      isNew
-        ? `Added ${record.month} Collection Entry for ${record.userName}`
-        : `Updated ${record.month} Collection Entry for ${record.userName}`,
-      `${record.plan} · ${record.lineCategory || 'Line Pending'} · ONU: ${record.onu}, Fiber: ${record.fiber}${turnOffScheduleNote}`
+      customTitle ??
+        (isNew
+          ? `Added ${record.month} Collection Entry for ${record.userName}`
+          : `Updated ${record.month} Collection Entry for ${record.userName}`),
+      customDetail ??
+        `${record.plan} · ${record.lineCategory || 'Line Pending'} · ONU: ${record.onu}, Fiber: ${record.fiber}${turnOffScheduleNote}`,
+      {
+        actorName: activeUser.name,
+        targetUser: `${record.userName} (${record.userId})`,
+      }
     );
 
     state.connections
@@ -372,6 +556,78 @@ export default function App() {
       .forEach((conn) => {
         void syncProductRecordToSheet(conn, record, 'upsert');
       });
+
+    if (removedTask) {
+      state.connections
+        .filter(
+          (c) =>
+            c.autoSync &&
+            (c.target === 'task_list' || c.target === 'unified') &&
+            isValidAppsScriptUrl(c.webAppUrl)
+        )
+        .forEach((conn) => {
+          void syncTaskRecordToSheet(conn, removedTask, 'delete');
+        });
+    }
+  };
+
+  const handleSaveProduct = (record: ProductCollectionRecord, isNew: boolean) => {
+    const existing = !isNew
+      ? state.products.find((p) => p.id === record.id)
+      : undefined;
+
+    if (!isNew && existing) {
+      const ctrl = canUserControlProductRecord(
+        activeUser,
+        state.roles,
+        existing,
+        state.monthLocks
+      );
+      if (!ctrl.allowed) {
+        setLiveToast({
+          title: `${existing.month} Sheet Locked`,
+          detail: ctrl.reason,
+        });
+        return;
+      }
+    }
+
+    const dupCheck = findProductUsernameDuplicates(
+      state.products,
+      record.userId,
+      record.month,
+      isNew ? undefined : record.id
+    );
+
+    const userIdChanged =
+      !existing ||
+      existing.userId.trim().toLowerCase() !== record.userId.trim().toLowerCase() ||
+      existing.month !== record.month;
+
+    if (
+      dupCheck.sameMonthMatch ||
+      (dupCheck.otherMonthMatches.length > 0 && (isNew || userIdChanged))
+    ) {
+      setProductConflictQueue((prev) => [
+        ...prev,
+        {
+          id: `conflict-save-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          source: 'product_save',
+          targetMonth: record.month,
+          userId: record.userId,
+          userName: record.userName,
+          plan: record.plan,
+          reasonForLeaving: record.reasonForLeaving,
+          assignedUserName: record.openBy || record.assignedUserName,
+          sameMonthMatch: dupCheck.sameMonthMatch,
+          otherMonthMatches: dupCheck.otherMonthMatches,
+          productPayload: { record, isNew },
+        },
+      ]);
+      return;
+    }
+
+    commitProductRecord(record, isNew);
   };
 
   const handleDeleteProduct = (id: string) => {
@@ -485,10 +741,25 @@ export default function App() {
         return;
       }
 
+      const doneEval = evaluateMarkDoneForReason(
+        target.reason,
+        target.firstCallRemarks,
+        target.secondCallRemarks,
+        state.categories.callReasonRules
+      );
+      if (!doneEval.allowed) {
+        setLiveToast({
+          title: 'Mark Done Blocked',
+          detail: doneEval.reasonText,
+        });
+        return;
+      }
+
       const newTask = buildTaskFromPhoneCall(
         target,
         activeUser.name,
-        state.officeRules
+        state.officeRules,
+        activeUser.id
       );
 
       setState((prev) => ({
@@ -497,6 +768,10 @@ export default function App() {
           c.id === phoneCallId
             ? {
                 ...c,
+                callBy: c.callBy?.trim() ? c.callBy : newTask.callBy,
+                callByUserId: c.callBy?.trim()
+                  ? c.callByUserId
+                  : newTask.callByUserId,
                 doneForTask: true,
                 doneAt: newTask.createdAt,
                 taskId: newTask.id,
@@ -512,9 +787,7 @@ export default function App() {
       pushNotification(
         'task_list',
         `Moved to Task List: ${target.name} (${target.username})`,
-        `${activeUser.name} marked Done (✓)${
-          newTask.officeName ? ` · ${newTask.officeName}` : ''
-        } · Removed from Phone Call queue and queued in Task List`,
+        `${activeUser.name} marked Done (✓) · Task owner: ${newTask.callBy} · Removed from Phone Call queue and queued in Task List`,
         {
           actorName: activeUser.name,
           targetUser: `${target.name} (${target.username})`,
@@ -527,16 +800,42 @@ export default function App() {
         .filter(
           (c) =>
             c.autoSync &&
-            c.target === 'unified' &&
+            (c.target === 'task_list' || c.target === 'unified') &&
             isValidAppsScriptUrl(c.webAppUrl)
         )
         .forEach((conn) => {
-          void syncTaskRecordToSheet(conn, newTask);
+          void syncTaskRecordToSheet(conn, newTask, 'upsert');
+        });
+
+      const updatedPhoneRecord: PhoneCallRecord = {
+        ...target,
+        callBy: target.callBy?.trim() ? target.callBy : newTask.callBy,
+        callByUserId: target.callBy?.trim()
+          ? target.callByUserId
+          : newTask.callByUserId,
+        doneForTask: true,
+        doneAt: newTask.createdAt,
+        taskId: newTask.id,
+        archivedFromQueue: true,
+        needsRecall: false,
+        followUpResolved: true,
+      };
+      state.connections
+        .filter(
+          (c) =>
+            c.autoSync &&
+            (c.target === 'phone_call' || c.target === 'unified') &&
+            isValidAppsScriptUrl(c.webAppUrl)
+        )
+        .forEach((conn) => {
+          void syncPhoneCallRecordToSheet(conn, updatedPhoneRecord);
         });
     },
     [
+      activeUser.id,
       activeUser.name,
       pushNotification,
+      state.categories.callReasonRules,
       state.connections,
       state.officeRules,
       state.phoneCalls,
@@ -608,6 +907,18 @@ export default function App() {
     const existing = state.phoneCalls.find((c) => c.id === id);
     if (!existing) return;
     const { markDoneToTask, followUpDate, ...callPatch } = updates;
+    // Once 1st Call Remarks is saved, it becomes locked and cannot be overwritten
+    const preservedFirstRemarks = existing.firstCallRemarks.trim()
+      ? existing.firstCallRemarks
+      : callPatch.firstCallRemarks;
+    const allowDone =
+      Boolean(markDoneToTask) &&
+      evaluateMarkDoneForReason(
+        updates.reason,
+        preservedFirstRemarks,
+        updates.secondCallRemarks,
+        state.categories.callReasonRules
+      ).allowed;
 
     const noResponseSelected = isNoResponseReason(updates.reason);
     const followUpSelected = isFollowUpReason(updates.reason);
@@ -615,10 +926,11 @@ export default function App() {
     const updated: PhoneCallRecord = {
       ...existing,
       ...callPatch,
+      firstCallRemarks: preservedFirstRemarks,
       callByUserId: activeUser.id,
-      needsRecall: noResponseSelected && !markDoneToTask,
-      followUpDate: followUpSelected && !markDoneToTask ? followUpDate : undefined,
-      followUpResolved: !followUpSelected || Boolean(markDoneToTask),
+      needsRecall: noResponseSelected && !allowDone,
+      followUpDate: followUpSelected && !allowDone ? followUpDate : undefined,
+      followUpResolved: !followUpSelected || allowDone,
     };
 
     const calledDateObj = new Date(updates.lastCalledAt);
@@ -635,7 +947,7 @@ export default function App() {
       callBy: updates.callBy,
       callByUserId: activeUser.id,
       reason: updates.reason,
-      firstCallRemarks: updates.firstCallRemarks,
+      firstCallRemarks: preservedFirstRemarks,
       secondCallRemarks: updates.secondCallRemarks,
       calledAt: validDate.toISOString(),
       month: MONTHS[validDate.getMonth()],
@@ -649,11 +961,10 @@ export default function App() {
     }));
 
     const remarkSummary =
-      updates.secondCallRemarks || updates.firstCallRemarks || 'No remarks entered';
+      updates.secondCallRemarks || preservedFirstRemarks || 'No remarks entered';
     const formattedDate = formatNotifCallDate(validDate.toISOString());
-    const branchOffice = resolveOfficeByCustId(existing.custId, state.officeRules);
 
-    if (noResponseSelected && !markDoneToTask) {
+    if (noResponseSelected && !allowDone) {
       pushNotification(
         'phone_call',
         `Call Again (No Response): ${existing.name} (${existing.username})`,
@@ -665,16 +976,17 @@ export default function App() {
           callDate: validDate.toISOString(),
         }
       );
-    } else if (followUpSelected && followUpDate && !markDoneToTask) {
+    } else if (followUpSelected && followUpDate && !allowDone) {
+      const formattedFollowUp = formatPortalDate(followUpDate);
       pushNotification(
         'phone_call',
-        `Follow-Up Call Scheduled (${followUpDate}): ${existing.name} (${existing.username})`,
-        `Alert for ${updates.callBy} & ${branchOffice?.officeName ?? 'Office'} Team · Call Date: ${followUpDate} · "${remarkSummary}"`,
+        `Follow-Up Call Scheduled (${formattedFollowUp}): ${existing.name} (${existing.username})`,
+        `Alert for ${updates.callBy} & Team · Call Date: ${formattedFollowUp} · "${remarkSummary}"`,
         {
           actorName: updates.callBy,
           targetUser: `${existing.name} (${existing.username})`,
           reason: updates.reason,
-          callDate: followUpDate,
+          callDate: formattedFollowUp,
         }
       );
     } else {
@@ -691,7 +1003,7 @@ export default function App() {
       );
     }
 
-    if (markDoneToTask && !existing.doneForTask) {
+    if (allowDone && !existing.doneForTask) {
       handleMarkDoneToTask(id, updated);
     }
 
@@ -708,21 +1020,54 @@ export default function App() {
       });
   };
 
-  // Stage 2 -> Stage 3: Assign Task to Staff -> Auto-entry into Product Collection up to Plan AND remove from Task List
+  // Stage 2 -> Stage 3: Assign Task to Staff -> Duplicate & Cross-Month Check -> Auto-entry into Product Collection
   const handleAssignTaskToCollection = (
     taskId: string,
     assignedUserId: string,
-    targetMonth: MonthKey
+    targetMonth: MonthKey,
+    reasonForLeaving?: string
   ) => {
     const task = state.tasks.find((t) => t.id === taskId);
     const assignedUser = state.users.find((u) => u.id === assignedUserId);
     if (!task || !assignedUser) return;
 
+    const chosenReason = (reasonForLeaving ?? task.reasonForLeaving ?? '').trim();
+    const enrichedTask: TaskItem = {
+      ...task,
+      reasonForLeaving: chosenReason || undefined,
+    };
+
+    const dupCheck = findProductUsernameDuplicates(
+      state.products,
+      task.username,
+      targetMonth
+    );
+
+    if (dupCheck.sameMonthMatch || dupCheck.otherMonthMatches.length > 0) {
+      setProductConflictQueue((prev) => [
+        ...prev,
+        {
+          id: `conflict-task-${task.id}-${Date.now()}`,
+          source: 'task_assign',
+          targetMonth,
+          userId: task.username,
+          userName: task.name,
+          plan: task.packagePlan,
+          reasonForLeaving: chosenReason || undefined,
+          assignedUserName: assignedUser.name,
+          sameMonthMatch: dupCheck.sameMonthMatch,
+          otherMonthMatches: dupCheck.otherMonthMatches,
+          taskPayload: { task: enrichedTask, assignedUser },
+        },
+      ]);
+      return;
+    }
+
     const existingMonthProducts = state.products.filter(
       (p) => p.month === targetMonth
     );
     const newProduct = buildProductRecordFromTask(
-      task,
+      enrichedTask,
       targetMonth,
       assignedUser,
       activeUser.name,
@@ -730,36 +1075,290 @@ export default function App() {
       state.officeRules
     );
 
-    setState((prev) => ({
-      ...prev,
-      products: [...prev.products, newProduct],
-      // Remove task from Task List immediately once auto-entered into Product Collection
-      tasks: prev.tasks.filter((t) => t.id !== taskId),
-    }));
-
-    pushNotification(
-      'product_collection',
+    commitProductRecord(
+      newProduct,
+      true,
+      enrichedTask,
       `Moved to ${targetMonth} Collection (${newProduct.officeName ?? 'Branch'})`,
-      `${task.name} (${task.username}) assigned to ${assignedUser.name} · Auto-entered up to Plan (${task.packagePlan}) and removed from Task List.`,
-      {
-        actorName: activeUser.name,
-        targetUser: `${task.name} (${task.username})`,
-      }
+      `${task.name} (${task.username}) assigned to ${assignedUser.name}${
+        chosenReason ? ` · Reason: ${chosenReason}` : ''
+      } · Auto-entered into Product Collection and removed from Task List.`
     );
-
-    state.connections
-      .filter(
-        (c) =>
-          c.autoSync &&
-          (c.target === 'product_collection' || c.target === 'unified') &&
-          isValidAppsScriptUrl(c.webAppUrl)
-      )
-      .forEach((conn) => {
-        void syncProductRecordToSheet(conn, newProduct, 'upsert');
-      });
   };
 
-  const handleAddPhoneCustomer = (record: PhoneCallRecord) => {
+  // Stage 3 Excel/CSV Bulk Upload handler (strict Username uniqueness + cross-month interactive popup)
+  const handleBulkProductUploadParsed = (
+    targetMonth: MonthKey,
+    parsed: ParsedProductCollectionUpload,
+    updateSameMonthDuplicates: boolean
+  ) => {
+    const existingTargetRecords = state.products.filter(
+      (p) => p.month === targetMonth
+    );
+    let nextSl = getNextSerialNumber(existingTargetRecords);
+    const normalizedCleanImports = parsed.cleanImports.map((item) => {
+      const assignedSl = item.slNo > 0 ? item.slNo : nextSl;
+      nextSl = Math.max(nextSl, assignedSl) + 1;
+      return { ...item, slNo: assignedSl };
+    });
+
+    const updatedSameMonthMap = new Map<string, ProductCollectionRecord>();
+    if (updateSameMonthDuplicates) {
+      for (const pair of parsed.sameMonthDuplicates) {
+        updatedSameMonthMap.set(
+          pair.existing.id,
+          mergeProductIntoExisting(pair.existing, pair.incoming)
+        );
+      }
+    }
+
+    if (normalizedCleanImports.length > 0 || updatedSameMonthMap.size > 0) {
+      const toSync = [
+        ...Array.from(updatedSameMonthMap.values()),
+        ...normalizedCleanImports,
+      ];
+      setState((prev) => ({
+        ...prev,
+        products: [
+          ...prev.products.map((p) => updatedSameMonthMap.get(p.id) ?? p),
+          ...normalizedCleanImports,
+        ],
+      }));
+
+      const targetConns = state.connections.filter(
+        (c) =>
+          (c.target === 'product_collection' || c.target === 'unified') &&
+          isValidAppsScriptUrl(c.webAppUrl)
+      );
+      const autoSyncConns = targetConns.filter((c) => c.autoSync);
+
+      if (autoSyncConns.length > 0) {
+        void (async () => {
+          for (const conn of autoSyncConns) {
+            setBusyConnectionId(conn.id);
+            const res = await upsertProductsBatch(conn, toSync);
+            updateConnectionStatus(conn.id, {
+              status: res.ok ? 'connected' : 'error',
+              lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+              lastMessage: res.ok
+                ? res.message || `Synced ${targetMonth} Product Collection to Google Sheet.`
+                : res.error || 'Product Collection sheet upload failed.',
+            });
+            setLiveToast(
+              res.ok
+                ? {
+                    title: `${targetMonth} Synced to Google Sheet`,
+                    detail: `${toSync.length} record(s) merged into your connected sheet (existing rows preserved).`,
+                  }
+                : {
+                    title: 'Google Sheet Sync Failed',
+                    detail:
+                      res.error ||
+                      'Saved locally in browser cache, but could not reach Google Apps Script.',
+                  }
+            );
+            setBusyConnectionId(null);
+          }
+        })();
+      } else if (targetConns.length === 0) {
+        setLiveToast({
+          title: 'Saved in Browser Cache Only',
+          detail:
+            'No Google Apps Script Web App URL is configured yet. Add your URL in Google Sheet API to push to Google Sheet.',
+        });
+      }
+    }
+
+    const parts: string[] = [];
+    if (normalizedCleanImports.length > 0) {
+      parts.push(`${normalizedCleanImports.length} new added to ${targetMonth}`);
+    }
+    if (parsed.sameMonthDuplicates.length > 0) {
+      parts.push(
+        updateSameMonthDuplicates
+          ? `${updatedSameMonthMap.size} existing ${targetMonth} updated`
+          : `${parsed.sameMonthDuplicates.length} same-sheet duplicate(s) blocked`
+      );
+    }
+    if (parsed.otherMonthConflicts.length > 0) {
+      parts.push(
+        `${parsed.otherMonthConflicts.length} cross-month match(es) awaiting choice`
+      );
+    }
+    if (parts.length > 0) {
+      pushNotification(
+        'product_collection',
+        `${targetMonth} Sheet Upload Processed`,
+        parts.join(' · ')
+      );
+    }
+
+    if (parsed.otherMonthConflicts.length > 0) {
+      const queued: PendingProductConflict[] = parsed.otherMonthConflicts.map(
+        (c, idx) => ({
+          id: `conflict-upload-${Date.now()}-${idx}`,
+          source: 'product_upload',
+          targetMonth,
+          userId: c.incoming.userId,
+          userName: c.incoming.userName,
+          plan: c.incoming.plan,
+          reasonForLeaving: c.incoming.reasonForLeaving,
+          assignedUserName: c.incoming.openBy || c.incoming.assignedUserName,
+          sameMonthMatch: null,
+          otherMonthMatches: c.otherMonthMatches,
+          productPayload: { record: c.incoming, isNew: true },
+        })
+      );
+      setProductConflictQueue((prev) => [...prev, ...queued]);
+    }
+  };
+
+  // Conflict Modal Resolution Handlers
+  const activeProductConflict = productConflictQueue[0] ?? null;
+
+  const shiftProductConflict = () => {
+    setProductConflictQueue((prev) => prev.slice(1));
+  };
+
+  const handleConflictChooseTargetMonth = (patch?: DuplicateResolutionPatch) => {
+    const conflict = productConflictQueue[0];
+    if (!conflict) return;
+
+    const { targetMonth, sameMonthMatch, taskPayload, productPayload } = conflict;
+
+    if (taskPayload) {
+      const { task, assignedUser } = taskPayload;
+      if (sameMonthMatch) {
+        const mergedBase = mergeTaskIntoProductRecord(
+          sameMonthMatch,
+          task,
+          assignedUser,
+          activeUser.name,
+          state.officeRules
+        );
+        const finalMerged = patch
+          ? applyDuplicatePatchToProductRecord(mergedBase, patch)
+          : mergedBase;
+        commitProductRecord(
+          finalMerged,
+          false,
+          task,
+          `Updated Existing ${targetMonth} Entry (${finalMerged.userId})`,
+          `${task.name} (${task.username}) updated in ${targetMonth} · ONU: ${finalMerged.onu}, Fiber: ${finalMerged.fiber}, TJ: ${finalMerged.tj}, Adapter: ${finalMerged.adapter}.`
+        );
+      } else {
+        const existingMonthProducts = state.products.filter(
+          (p) => p.month === targetMonth
+        );
+        const newProduct = buildProductRecordFromTask(
+          task,
+          targetMonth,
+          assignedUser,
+          activeUser.name,
+          existingMonthProducts,
+          state.officeRules
+        );
+        commitProductRecord(
+          newProduct,
+          true,
+          task,
+          `Added to ${targetMonth} Collection (${newProduct.userId})`,
+          `${task.name} (${task.username}) added in ${targetMonth} (previous month kept intact) · Assigned to ${assignedUser.name}.`
+        );
+      }
+    } else if (productPayload) {
+      const { record, isNew } = productPayload;
+      if (sameMonthMatch) {
+        const mergedBase = mergeProductIntoExisting(sameMonthMatch, record);
+        const finalMerged = patch
+          ? applyDuplicatePatchToProductRecord(mergedBase, patch)
+          : mergedBase;
+        commitProductRecord(
+          finalMerged,
+          false,
+          undefined,
+          `Updated Existing ${targetMonth} Entry (${finalMerged.userId})`,
+          `Updated existing ${targetMonth} record (${finalMerged.onu} ONU / ${finalMerged.fiber} Fiber) instead of creating a duplicate row.`
+        );
+      } else {
+        const monthRecords = state.products.filter((p) => p.month === targetMonth);
+        const finalRecord =
+          isNew && !record.slNo
+            ? { ...record, slNo: getNextSerialNumber(monthRecords) }
+            : record;
+        commitProductRecord(finalRecord, isNew);
+      }
+    }
+
+    shiftProductConflict();
+  };
+
+  const handleConflictChooseOtherMonth = (
+    existingOtherRecord: ProductCollectionRecord,
+    patch?: DuplicateResolutionPatch
+  ) => {
+    const conflict = productConflictQueue[0];
+    if (!conflict) return;
+
+    const { taskPayload, productPayload } = conflict;
+
+    let updatedOther: ProductCollectionRecord = existingOtherRecord;
+    let removedTask: TaskItem | undefined;
+
+    if (taskPayload) {
+      updatedOther = mergeTaskIntoProductRecord(
+        existingOtherRecord,
+        taskPayload.task,
+        taskPayload.assignedUser,
+        activeUser.name,
+        state.officeRules
+      );
+      removedTask = taskPayload.task;
+    } else if (productPayload) {
+      updatedOther = mergeProductIntoExisting(
+        existingOtherRecord,
+        productPayload.record
+      );
+    }
+
+    const finalUpdated = patch
+      ? applyDuplicatePatchToProductRecord(updatedOther, patch)
+      : updatedOther;
+
+    commitProductRecord(
+      finalUpdated,
+      false,
+      removedTask,
+      `Updated Existing ${existingOtherRecord.month} Sheet (${finalUpdated.userId})`,
+      `Updated ${existingOtherRecord.month} record for ${finalUpdated.userName} (@${finalUpdated.userId}) directly — ONU: ${finalUpdated.onu}, Fiber: ${finalUpdated.fiber}, TJ: ${finalUpdated.tj}, Adapter: ${finalUpdated.adapter}${
+        finalUpdated.reasonForLeaving
+          ? `, Reason: ${finalUpdated.reasonForLeaving}`
+          : ''
+      }.`
+    );
+
+    if (!patch) {
+      setSelectedMonth(existingOtherRecord.month);
+      setActiveTab('product_collection');
+      const canEditTarget = canUserControlProductRecord(
+        activeUser,
+        state.roles,
+        finalUpdated,
+        state.monthLocks
+      );
+      if (canEditTarget.allowed) {
+        setExternalEditProductId(existingOtherRecord.id);
+      }
+    }
+
+    shiftProductConflict();
+  };
+
+  const handleAddPhoneCustomer = async (rawRecord: PhoneCallRecord) => {
+    const record: PhoneCallRecord = {
+      ...rawRecord,
+      mobile: formatBangladeshMobile(rawRecord.mobile),
+    };
     setState((prev) => ({
       ...prev,
       phoneCalls: [...prev.phoneCalls, record],
@@ -769,14 +1368,44 @@ export default function App() {
       `Added ${record.username} (${record.status}) to Call Queue`,
       `${record.name} · ${record.mobile} · Balance: ${record.balance}`
     );
+
+    const autoSyncConns = state.connections.filter(
+      (c) =>
+        c.autoSync &&
+        (c.target === 'phone_call' || c.target === 'unified') &&
+        isValidAppsScriptUrl(c.webAppUrl)
+    );
+    for (const conn of autoSyncConns) {
+      setBusyConnectionId(conn.id);
+      const res = await syncPhoneCallRecordToSheet(conn, record);
+      updateConnectionStatus(conn.id, {
+        status: res.ok ? 'connected' : 'error',
+        lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+        lastMessage: res.ok
+          ? res.message || `Synced ${record.username} to Phone Call sheet.`
+          : res.error || 'Failed to sync subscriber to Google Sheet.',
+      });
+      if (!res.ok) {
+        setLiveToast({
+          title: 'Google Sheet Sync Failed',
+          detail:
+            res.error ||
+            'Saved in browser cache only — check your Google Apps Script deployment.',
+        });
+      }
+      setBusyConnectionId(null);
+    }
   };
 
-  const handleBulkImportPhoneCalls = (
+  const handleBulkImportPhoneCalls = async (
     imported: PhoneCallRecord[],
     skippedCount: number,
     duplicateUsernames: string[],
     missingRecords: PhoneCallRecord[]
   ) => {
+    const nextPhoneCalls =
+      imported.length > 0 ? [...state.phoneCalls, ...imported] : state.phoneCalls;
+
     if (imported.length > 0) {
       setState((prev) => ({
         ...prev,
@@ -813,12 +1442,95 @@ export default function App() {
         detailParts.join(' · ')
       );
     }
+
+    if (imported.length > 0) {
+      const targetConns = state.connections.filter(
+        (c) =>
+          (c.target === 'phone_call' || c.target === 'unified') &&
+          isValidAppsScriptUrl(c.webAppUrl)
+      );
+      const autoSyncConns = targetConns.filter((c) => c.autoSync);
+
+      if (autoSyncConns.length > 0) {
+        for (const conn of autoSyncConns) {
+          setBusyConnectionId(conn.id);
+          const res = await upsertPhoneCallsBatch(conn, imported);
+          updateConnectionStatus(conn.id, {
+            status: res.ok ? 'connected' : 'error',
+            lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+            lastMessage: res.ok
+              ? res.message || `Merged ${imported.length} Phone Call rows into Google Sheet.`
+              : res.error || 'Phone Call upload to Google Sheet failed.',
+          });
+          setLiveToast(
+            res.ok
+              ? {
+                  title: 'Phone Call Uploaded to Google Sheet',
+                  detail: `${imported.length} new subscriber(s) merged into Phone Call tab (existing Google Sheet rows kept safe).`,
+                }
+              : {
+                  title: 'Google Sheet Upload Failed',
+                  detail:
+                    res.error ||
+                    'Saved locally in browser cache only. Check your Apps Script Web App URL and Who has access = Anyone.',
+                }
+          );
+          setBusyConnectionId(null);
+        }
+      } else if (targetConns.length === 0) {
+        setLiveToast({
+          title: 'Saved in Browser Cache Only',
+          detail:
+            'No Google Apps Script Web App URL is set. Go to Google Sheet API to connect your Google Sheet so uploads push automatically.',
+        });
+      } else {
+        setLiveToast({
+          title: 'Auto-Sync Disabled on Google Sheet',
+          detail:
+            'Saved in browser cache. Click Sync Sheet or enable Auto-Sync on Save in Google Sheet API to push rows.',
+        });
+      }
+    }
+  };
+
+  const handleClearPhoneCallQueue = () => {
+    setState((prev) => ({
+      ...prev,
+      phoneCalls: [],
+    }));
+
+    setLiveToast({
+      title: 'Cleared Browser Cache Only',
+      detail:
+        'Local Phone Call cache removed from browser. Your Google Sheet rows remain untouched.',
+    });
+  };
+
+  const handleClearLocalOperationalCache = () => {
+    setState((prev) => ({
+      ...prev,
+      products: [],
+      phoneCalls: [],
+      tasks: [],
+      callLogs: [],
+      notifications: [],
+      mockDataPurged: true,
+    }));
+    setLiveToast({
+      title: 'Browser Cache Cleared',
+      detail:
+        'All cached local records removed. Your Google Sheet URL, users, roles & settings remain intact.',
+    });
   };
 
   // Settings Category update (propagates renames cleanly)
   const handleUpdateCategories = (
     next: SystemCategories,
-    renamed?: { key: keyof SystemCategories; oldValue: string; newValue: string }
+    renamed?: {
+      key: Exclude<keyof SystemCategories, 'callReasonRules'>;
+      oldValue: string;
+      newValue: string;
+    }
   ) => {
     setState((prev) => {
       if (!renamed) {
@@ -921,13 +1633,13 @@ export default function App() {
       status: res.ok ? 'connected' : 'error',
       lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
       lastMessage: res.ok
-        ? res.message || 'Initialized Jan-Dec & Phone_Calls sheets.'
+        ? res.message || 'Initialized Jan-Dec, Phone Call, and Task List sheets.'
         : res.error || 'Initialization failed.',
     });
     pushNotification(
       'system',
       res.ok ? `Initialized Sheets on ${conn.name}` : `Init Failed: ${conn.name}`,
-      res.ok ? res.message || 'Jan-Dec headers ready.' : res.error || ''
+      res.ok ? res.message || 'Sheet tabs initialized.' : res.error || ''
     );
     setBusyConnectionId(null);
   };
@@ -960,18 +1672,26 @@ export default function App() {
     setBusyConnectionId(conn.id);
     const res = await pullAllRecordsFromSheet(conn);
     if (res.ok && res.data) {
+      const pullProducts =
+        conn.target === 'product_collection' || conn.target === 'unified';
+      const pullPhoneCalls =
+        conn.target === 'phone_call' || conn.target === 'unified';
+      const pullTasks = conn.target === 'task_list' || conn.target === 'unified';
+
       setState((prev) => ({
         ...prev,
         products:
-          res.data?.products && res.data.products.length > 0
+          pullProducts && res.data?.products && res.data.products.length > 0
             ? res.data.products
             : prev.products,
         phoneCalls:
-          res.data?.phoneCalls && res.data.phoneCalls.length > 0
+          pullPhoneCalls &&
+          res.data?.phoneCalls &&
+          res.data.phoneCalls.length > 0
             ? res.data.phoneCalls
             : prev.phoneCalls,
         tasks:
-          res.data?.tasks && res.data.tasks.length > 0
+          pullTasks && res.data?.tasks && res.data.tasks.length > 0
             ? res.data.tasks
             : prev.tasks,
       }));
@@ -992,7 +1712,7 @@ export default function App() {
   };
 
   const handleQuickSyncForTarget = async (
-    target: 'product_collection' | 'phone_call'
+    target: 'product_collection' | 'phone_call' | 'task_list'
   ) => {
     const matching = state.connections.filter(
       (c) =>
@@ -1009,7 +1729,55 @@ export default function App() {
       return;
     }
     for (const conn of matching) {
-      await handlePushConnection(conn);
+      if (target === 'phone_call') {
+        if (state.phoneCalls.length === 0) {
+          await handlePullConnection(conn);
+        } else {
+          setBusyConnectionId(conn.id);
+          const res = await upsertPhoneCallsBatch(conn, state.phoneCalls);
+          updateConnectionStatus(conn.id, {
+            status: res.ok ? 'connected' : 'error',
+            lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+            lastMessage: res.ok
+              ? res.message || 'Merged Phone Call rows to Google Sheet.'
+              : res.error || 'Sync failed.',
+          });
+          setLiveToast({
+            title: res.ok ? 'Phone Call Synced to Sheet' : 'Phone Call Sync Failed',
+            detail: res.ok
+              ? res.message || 'Merged local Phone Call rows into Google Sheet.'
+              : res.error || 'Could not reach Google Apps Script.',
+          });
+          setBusyConnectionId(null);
+        }
+      } else if (target === 'product_collection') {
+        if (state.products.length === 0) {
+          await handlePullConnection(conn);
+        } else {
+          setBusyConnectionId(conn.id);
+          const res = await upsertProductsBatch(conn, state.products);
+          updateConnectionStatus(conn.id, {
+            status: res.ok ? 'connected' : 'error',
+            lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+            lastMessage: res.ok
+              ? res.message || 'Merged Product Collection rows to Google Sheet.'
+              : res.error || 'Sync failed.',
+          });
+          setLiveToast({
+            title: res.ok ? 'Product Collection Synced' : 'Product Collection Sync Failed',
+            detail: res.ok
+              ? res.message || 'Merged local Product Collection rows into Google Sheet.'
+              : res.error || 'Could not reach Google Apps Script.',
+          });
+          setBusyConnectionId(null);
+        }
+      } else {
+        if (state.tasks.length === 0) {
+          await handlePullConnection(conn);
+        } else {
+          await handlePushConnection(conn);
+        }
+      }
     }
   };
 
@@ -1025,6 +1793,18 @@ export default function App() {
         }}
         pendingTaskCount={pendingTaskCount}
         connectedSheetsCount={connectedSheetsCount}
+        activeAlerts={activeAlerts}
+        officeRules={state.officeRules}
+        onCallSubscriberNow={(callRec) => {
+          setActiveTab('phone_call');
+          setExternalCallRecordId(callRec.id);
+        }}
+        onCompleteTurnOffReconnect={handleCompleteTurnOffReconnect}
+        onJumpToReconnectRecord={(prod) => {
+          setSelectedMonth(prod.month);
+          setActiveTab('product_collection');
+          setExternalEditProductId(prod.id);
+        }}
         notifications={state.notifications}
         onMarkRead={(id) =>
           setState((prev) => ({
@@ -1068,21 +1848,6 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 min-w-0">
         <div className="max-w-[1400px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-          <LiveAlertsBanner
-            alerts={activeAlerts}
-            officeRules={state.officeRules}
-            onCallSubscriberNow={(callRec) => {
-              setActiveTab('phone_call');
-              setExternalCallRecordId(callRec.id);
-            }}
-            onCompleteTurnOffReconnect={handleCompleteTurnOffReconnect}
-            onJumpToReconnectRecord={(prod) => {
-              setSelectedMonth(prod.month);
-              setActiveTab('product_collection');
-              setExternalEditProductId(prod.id);
-            }}
-          />
-
           {activeTab === 'dashboard' && (
             <DashboardView
               products={state.products}
@@ -1100,27 +1865,22 @@ export default function App() {
           {activeTab === 'phone_call' && (
             <PhoneCallView
               records={state.phoneCalls}
+              products={state.products}
               categories={state.categories}
-              officeRules={state.officeRules}
-              users={state.users}
               roles={state.roles}
               activeUser={activeUser}
               canLogCall={can('log_phone_call')}
               canAddCustomer={can('add_phone_customer')}
-              canManageOfficeRules={can('manage_categories')}
               canExport={can('export_excel')}
               canSync={can('sync_sheets')}
               onLogCall={handleLogPhoneCall}
               onMarkDoneToTask={(id) => handleMarkDoneToTask(id)}
               onMarkActiveOutside={handleMarkActiveOutside}
               onJumpToTaskList={() => setActiveTab('task_list')}
-              onJumpToOfficeSettings={() => {
-                setSettingsInitialSubTab('office_sequences');
-                setActiveTab('settings');
-              }}
               onAddCustomer={handleAddPhoneCustomer}
               onBulkImport={handleBulkImportPhoneCalls}
               onSyncSheets={() => handleQuickSyncForTarget('phone_call')}
+              onClearQueue={handleClearPhoneCallQueue}
               externalCallRecordId={externalCallRecordId}
               onClearExternalCallRecord={() => setExternalCallRecordId(null)}
               isSyncing={busyConnectionId !== null}
@@ -1132,10 +1892,14 @@ export default function App() {
               tasks={state.tasks}
               users={state.users}
               roles={state.roles}
+              categories={state.categories}
               activeUser={activeUser}
               officeRules={state.officeRules}
               monthLocks={state.monthLocks}
               canManageTasks={can('manage_tasks')}
+              canSync={can('sync_sheets')}
+              isSyncing={busyConnectionId !== null}
+              onSyncSheets={() => handleQuickSyncForTarget('task_list')}
               onAssignTaskToCollection={handleAssignTaskToCollection}
               onJumpToPhoneCall={() => setActiveTab('phone_call')}
             />
@@ -1153,6 +1917,7 @@ export default function App() {
               officeRules={state.officeRules}
               monthLocks={state.monthLocks}
               pendingTaskCount={pendingTaskCount}
+              canAdd={can('add_product')}
               canEdit={can('edit_product')}
               canDelete={can('delete_product')}
               canUpdateOpenBy={can('update_open_by')}
@@ -1162,6 +1927,7 @@ export default function App() {
               onSaveRecord={handleSaveProduct}
               onDeleteRecord={handleDeleteProduct}
               onQuickFieldChange={handleQuickProductChange}
+              onBulkUploadParsed={handleBulkProductUploadParsed}
               onSyncSheets={() => handleQuickSyncForTarget('product_collection')}
               onJumpToTaskList={() => setActiveTab('task_list')}
               onJumpToMonthLockSettings={() => {
@@ -1192,6 +1958,13 @@ export default function App() {
               onInitSheets={handleInitSheets}
               onPushConnection={handlePushConnection}
               onPullConnection={handlePullConnection}
+              onClearLocalCache={handleClearLocalOperationalCache}
+              cachedCounts={{
+                phoneCalls: state.phoneCalls.length,
+                tasks: state.tasks.length,
+                products: state.products.length,
+                callLogs: state.callLogs.length,
+              }}
               busyConnectionId={busyConnectionId}
               canSyncSheets={can('sync_sheets')}
             />
@@ -1202,15 +1975,6 @@ export default function App() {
               initialSubTab={settingsInitialSubTab}
               categories={state.categories}
               onUpdateCategories={handleUpdateCategories}
-              officeRules={state.officeRules}
-              onUpdateOfficeRules={(next) => {
-                setState((prev) => ({ ...prev, officeRules: next }));
-                pushNotification(
-                  'system',
-                  'Updated Office Cust ID Sequences',
-                  `Office Cust ID ranges & calling assignments updated by ${activeUser.name}`
-                );
-              }}
               roles={state.roles}
               onUpdateRoles={(next) => {
                 setState((prev) => ({ ...prev, roles: next }));
@@ -1251,6 +2015,16 @@ export default function App() {
           )}
         </div>
       </main>
+
+      <ProductDuplicateModal
+        conflict={activeProductConflict}
+        categories={state.categories}
+        queueTotal={productConflictQueue.length}
+        onChooseTargetMonth={handleConflictChooseTargetMonth}
+        onChooseExistingOtherMonth={handleConflictChooseOtherMonth}
+        onSkip={shiftProductConflict}
+        onCancelAll={() => setProductConflictQueue([])}
+      />
 
       {/* Subtle Apple-style Live Notification Toast */}
       {liveToast && (

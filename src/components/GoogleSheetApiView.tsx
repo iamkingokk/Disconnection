@@ -8,14 +8,10 @@ import {
   Download,
   FileCode2,
   FileSpreadsheet,
-  Plus,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import {
-  AppsScriptConnection,
-  SheetConnectionTarget,
-} from '../types/portal';
+import { AppsScriptConnection } from '../types/portal';
 import { GOOGLE_APPS_SCRIPT_CODE } from '../services/appsScriptApi';
 import { isValidAppsScriptUrl } from '../utils/portalLogic';
 
@@ -26,6 +22,13 @@ interface GoogleSheetApiViewProps {
   onInitSheets: (conn: AppsScriptConnection) => Promise<void>;
   onPushConnection: (conn: AppsScriptConnection) => Promise<void>;
   onPullConnection: (conn: AppsScriptConnection) => Promise<void>;
+  onClearLocalCache?: () => void;
+  cachedCounts?: {
+    phoneCalls: number;
+    tasks: number;
+    products: number;
+    callLogs: number;
+  };
   busyConnectionId: string | null;
   canSyncSheets: boolean;
 }
@@ -33,8 +36,8 @@ interface GoogleSheetApiViewProps {
 const DEPLOY_STEPS = [
   {
     step: '1',
-    title: 'Open Apps Script',
-    detail: 'Open your Google Sheet → Extensions → Apps Script.',
+    title: 'Open One Google Sheet',
+    detail: 'Open your single master Google Sheet → Extensions → Apps Script.',
   },
   {
     step: '2',
@@ -53,15 +56,15 @@ const DEPLOY_STEPS = [
   },
   {
     step: '5',
-    title: 'Connect URL Here',
-    detail: 'Copy the /exec URL below, click Test API & Init All Sheets.',
+    title: 'Paste One URL Below',
+    detail: 'Paste the /exec URL once → click Test API & Init All Tabs.',
   },
 ];
 
 const AUTO_CREATED_SHEETS = [
-  { name: 'Jan – Dec (12 Tabs)', desc: 'Product Collection (20 cols)' },
-  { name: 'Phone_Calls', desc: 'Row-2 headers (29+ cols)' },
-  { name: 'Task_List', desc: 'Stage 2 assigned tasks' },
+  { name: 'Phone Call', desc: 'Single tab · Row-2 headers (29+ cols)' },
+  { name: 'Task List', desc: 'Single tab · Stage 2 caller tasks' },
+  { name: 'Jan – Dec (12 Tabs)', desc: 'Monthly Product Collection tabs' },
   { name: 'Call_Logs', desc: 'Monthly agent call history' },
   { name: 'Notifications', desc: 'Live portal activity audit' },
 ];
@@ -73,35 +76,41 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
   onInitSheets,
   onPushConnection,
   onPullConnection,
+  onClearLocalCache,
+  cachedCounts,
   busyConnectionId,
   canSyncSheets,
 }) => {
-  const [newConnName, setNewConnName] = useState('');
-  const [newConnTarget, setNewConnTarget] =
-    useState<SheetConnectionTarget>('unified');
-  const [newConnUrl, setNewConnUrl] = useState('');
   const [showScriptCode, setShowScriptCode] = useState(true);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [confirmClearCache, setConfirmClearCache] = useState(false);
 
-  const connectedCount = connections.filter((c) => c.status === 'connected').length;
+  const primaryConn: AppsScriptConnection = connections[0] ?? {
+    id: 'conn-unified',
+    name: 'FiberFlow Master Google Sheet (Single Workbook)',
+    target: 'unified',
+    webAppUrl: '',
+    sheetIdOrNote:
+      'Single Google Sheet containing Phone Call, Task List, Jan–Dec (Product Collection), Call_Logs & Notifications tabs',
+    autoSync: true,
+    status: 'unconfigured',
+    lastMessage:
+      'Paste your single deployed Google Apps Script Web App URL here to sync Phone Call, Task List & Jan–Dec Product Collection.',
+  };
+
+  const isConnected = primaryConn.status === 'connected';
+  const urlValid = isValidAppsScriptUrl(primaryConn.webAppUrl);
+  const isBusy = busyConnectionId === primaryConn.id;
   const scriptLineCount = GOOGLE_APPS_SCRIPT_CODE.split('\n').length;
 
-  const handleAddConnection = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newConnName.trim()) return;
-    const conn: AppsScriptConnection = {
-      id: `conn-${Date.now()}`,
-      name: newConnName.trim(),
-      target: newConnTarget,
-      webAppUrl: newConnUrl.trim(),
-      sheetIdOrNote: 'Custom Google Apps Script Web App connection',
-      autoSync: true,
-      status: 'unconfigured',
-      lastMessage: 'Click Test API to verify your deployed Web App URL.',
-    };
-    onUpdateConnections([...connections, conn]);
-    setNewConnName('');
-    setNewConnUrl('');
+  const updatePrimaryConnection = (patch: Partial<AppsScriptConnection>) => {
+    onUpdateConnections([
+      {
+        ...primaryConn,
+        ...patch,
+        target: 'unified',
+      },
+    ]);
   };
 
   const handleCopyCode = async () => {
@@ -137,28 +146,27 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
             Google Sheet API
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Connect Google Apps Script Web App URLs and copy/download the deployable{' '}
-            <span className="font-mono text-xs font-semibold text-slate-800">
-              Code.gs / .js
-            </span>{' '}
-            backend script for your Google Sheet.
+            Connect <span className="font-semibold text-slate-800">one single Google Sheet</span> via Google Apps Script Web App URL — it automatically manages{' '}
+            <span className="font-mono text-xs font-semibold text-slate-800">Phone Call</span>,{' '}
+            <span className="font-mono text-xs font-semibold text-slate-800">Task List</span>, and{' '}
+            <span className="font-mono text-xs font-semibold text-slate-800">Jan–Dec Product Collection</span> tabs in the same workbook.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
           <span
             className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl border whitespace-nowrap ${
-              connectedCount > 0
+              isConnected
                 ? 'bg-emerald-50/90 text-emerald-800 border-emerald-200/80'
                 : 'bg-white/80 text-slate-600 border-blue-200/80'
             }`}
           >
             <span
               className={`h-2 w-2 rounded-full ${
-                connectedCount > 0 ? 'bg-emerald-500' : 'bg-slate-300'
+                isConnected ? 'bg-emerald-500' : 'bg-slate-300'
               }`}
             />
-            {connectedCount}/{connections.length} Sheet APIs Connected
+            {isConnected ? 'Single Google Sheet Connected' : 'Single Sheet Not Connected'}
           </span>
 
           <button
@@ -195,10 +203,10 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5">
           <h2 className="font-display text-sm font-bold text-slate-900 flex items-center gap-2">
             <FileSpreadsheet className="w-4 h-4 text-[#0071e3]" />
-            How to Deploy in Google Sheets Apps Script
+            How to Deploy in Your Single Google Sheet
           </h2>
           <span className="text-[11px] text-slate-500">
-            Takes ~1 minute · No server setup required
+            1 Google Sheet · All tabs auto-created · No server setup required
           </span>
         </div>
 
@@ -230,225 +238,197 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
         </div>
       )}
 
-      {/* Connected Google Sheet API Endpoints */}
-      <div className="space-y-4">
-        {connections.map((conn) => {
-          const urlValid = isValidAppsScriptUrl(conn.webAppUrl);
-          const isBusy = busyConnectionId === conn.id;
-          return (
-            <section
-              key={conn.id}
-              className="glass-panel rounded-2xl p-5 space-y-4"
-            >
-              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Database className="w-4 h-4 text-[#0071e3] shrink-0" />
-                    <h2 className="font-display text-base font-bold text-slate-900">
-                      {conn.name}
-                    </h2>
-                  </div>
-                  <p className="text-xs text-slate-500 mt-1">
-                    Scope:{' '}
-                    <span className="font-medium text-slate-700">
-                      {conn.target === 'product_collection'
-                        ? 'Product Collection (Jan – Dec)'
-                        : conn.target === 'phone_call'
-                        ? 'Phone Call Sheet (Expired & Lock)'
-                        : 'Unified (Jan–Dec, Phone Calls, Task List, Call Logs & Notifications)'}
-                    </span>
-                    <span className="mx-2 text-slate-300" aria-hidden="true">
-                      ·
-                    </span>
-                    <span
-                      className={
-                        conn.status === 'connected'
-                          ? 'text-emerald-700 font-semibold'
-                          : conn.status === 'error'
-                          ? 'text-rose-700 font-semibold'
-                          : 'text-slate-500'
-                      }
-                    >
-                      {conn.status === 'connected'
-                        ? 'Connected'
-                        : conn.status === 'error'
-                        ? 'Connection Error'
-                        : 'Not Connected Yet'}
-                    </span>
-                    {conn.lastSyncedAt && (
-                      <>
-                        <span className="mx-2 text-slate-300" aria-hidden="true">
-                          ·
-                        </span>
-                        <span className="font-mono tabular-nums text-slate-400">
-                          Last sync:{' '}
-                          {new Date(conn.lastSyncedAt).toLocaleTimeString()}
-                        </span>
-                      </>
-                    )}
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-3 shrink-0">
-                  <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={conn.autoSync}
-                      disabled={!canSyncSheets}
-                      onChange={(e) =>
-                        onUpdateConnections(
-                          connections.map((c) =>
-                            c.id === conn.id
-                              ? { ...c, autoSync: e.target.checked }
-                              : c
-                          )
-                        )
-                      }
-                      className="h-3.5 w-3.5 accent-[#0071e3]"
-                    />
-                    Auto-Sync on Save
-                  </label>
-                  {connections.length > 1 && canSyncSheets && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateConnections(
-                          connections.filter((c) => c.id !== conn.id)
-                        )
-                      }
-                      aria-label={`Remove ${conn.name}`}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex flex-col lg:flex-row gap-2.5">
-                <input
-                  type="url"
-                  value={conn.webAppUrl}
-                  disabled={!canSyncSheets}
-                  onChange={(e) =>
-                    onUpdateConnections(
-                      connections.map((c) =>
-                        c.id === conn.id
-                          ? { ...c, webAppUrl: e.target.value }
-                          : c
-                      )
-                    )
-                  }
-                  placeholder="https://script.google.com/macros/s/AKfycb.../exec"
-                  aria-label={`Apps Script Web App URL for ${conn.name}`}
-                  className="glass-input flex-1 px-3.5 py-2 text-xs rounded-xl font-mono"
-                />
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled={!canSyncSheets || !urlValid || isBusy}
-                    onClick={() => void onTestConnection(conn)}
-                    className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/85 hover:bg-white border border-blue-200/80 rounded-xl disabled:opacity-45 cursor-pointer whitespace-nowrap"
-                  >
-                    Test API
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canSyncSheets || !urlValid || isBusy}
-                    onClick={() => void onInitSheets(conn)}
-                    className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/85 hover:bg-white border border-blue-200/80 rounded-xl disabled:opacity-45 cursor-pointer whitespace-nowrap"
-                  >
-                    Init All Sheets
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canSyncSheets || !urlValid || isBusy}
-                    onClick={() => void onPullConnection(conn)}
-                    className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/85 hover:bg-white border border-blue-200/80 rounded-xl disabled:opacity-45 cursor-pointer whitespace-nowrap"
-                  >
-                    Pull Sheet
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canSyncSheets || !urlValid || isBusy}
-                    onClick={() => void onPushConnection(conn)}
-                    className="px-3.5 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl disabled:opacity-45 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`}
-                    />
-                    Push Sync
-                  </button>
-                </div>
-              </div>
-
-              {conn.lastMessage && (
-                <p
-                  className={`text-xs ${
-                    conn.status === 'error'
-                      ? 'text-rose-700'
-                      : conn.status === 'connected'
-                      ? 'text-emerald-700'
-                      : 'text-slate-500'
-                  }`}
-                >
-                  {conn.lastMessage}
-                </p>
+      {/* Single Master Google Sheet Endpoint */}
+      <section className="glass-panel rounded-2xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Database className="w-4 h-4 text-[#0071e3] shrink-0" />
+              <h2 className="font-display text-base font-bold text-slate-900">
+                {primaryConn.name}
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              Single Workbook Tabs:{' '}
+              <span className="font-medium text-slate-700">
+                Phone Call + Task List + Jan–Dec (Product Collection) + Call_Logs + Notifications
+              </span>
+              <span className="mx-2 text-slate-300" aria-hidden="true">
+                ·
+              </span>
+              <span
+                className={
+                  primaryConn.status === 'connected'
+                    ? 'text-emerald-700 font-semibold'
+                    : primaryConn.status === 'error'
+                    ? 'text-rose-700 font-semibold'
+                    : 'text-slate-500'
+                }
+              >
+                {primaryConn.status === 'connected'
+                  ? 'Connected'
+                  : primaryConn.status === 'error'
+                  ? 'Connection Error'
+                  : 'Not Connected Yet'}
+              </span>
+              {primaryConn.lastSyncedAt && (
+                <>
+                  <span className="mx-2 text-slate-300" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-400">
+                    Last sync:{' '}
+                    {new Date(primaryConn.lastSyncedAt).toLocaleTimeString()}
+                  </span>
+                </>
               )}
-            </section>
-          );
-        })}
-      </div>
+            </p>
+          </div>
 
-      {/* Add Another Google Sheet API Connection */}
-      {canSyncSheets && (
-        <section className="glass-panel rounded-2xl p-5">
-          <h2 className="font-display text-sm font-bold text-slate-900">
-            Add Another Google Sheet Web App URL
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5 mb-3">
-            Connect multiple spreadsheets across branches, POPs, or separate annual workbooks
-          </p>
-          <form
-            onSubmit={handleAddConnection}
-            className="grid grid-cols-1 sm:grid-cols-4 gap-2.5"
-          >
-            <input
-              type="text"
-              required
-              value={newConnName}
-              onChange={(e) => setNewConnName(e.target.value)}
-              placeholder="Sheet label (e.g. Uttara Branch Sheet)"
-              className="glass-input px-3 py-2 text-xs rounded-xl"
-            />
-            <select
-              value={newConnTarget}
-              onChange={(e) =>
-                setNewConnTarget(e.target.value as SheetConnectionTarget)
-              }
-              className="glass-input px-3 py-2 text-xs rounded-xl"
-            >
-              <option value="unified">Unified (All Sheets + Tasks + Call Logs)</option>
-              <option value="product_collection">Product Collection (Jan–Dec)</option>
-              <option value="phone_call">Phone Call (Expired &amp; Lock)</option>
-            </select>
-            <input
-              type="url"
-              value={newConnUrl}
-              onChange={(e) => setNewConnUrl(e.target.value)}
-              placeholder="https://script.google.com/macros/s/.../exec"
-              className="glass-input px-3 py-2 text-xs rounded-xl font-mono"
-            />
+          <div className="flex items-center gap-3 shrink-0">
+            <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={primaryConn.autoSync}
+                disabled={!canSyncSheets}
+                onChange={(e) =>
+                  updatePrimaryConnection({ autoSync: e.target.checked })
+                }
+                className="h-3.5 w-3.5 accent-[#0071e3]"
+              />
+              Auto-Sync on Save
+            </label>
+          </div>
+        </div>
+
+        <div className="flex flex-col lg:flex-row gap-2.5">
+          <input
+            type="url"
+            value={primaryConn.webAppUrl}
+            disabled={!canSyncSheets}
+            onChange={(e) =>
+              updatePrimaryConnection({ webAppUrl: e.target.value })
+            }
+            placeholder="https://script.google.com/macros/s/AKfycb.../exec"
+            aria-label={`Apps Script Web App URL for ${primaryConn.name}`}
+            className="glass-input flex-1 px-3.5 py-2 text-xs rounded-xl font-mono"
+          />
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
-              type="submit"
-              className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+              type="button"
+              disabled={!canSyncSheets || !urlValid || isBusy}
+              onClick={() => void onTestConnection(primaryConn)}
+              className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/85 hover:bg-white border border-blue-200/80 rounded-xl disabled:opacity-45 cursor-pointer whitespace-nowrap"
             >
-              <Plus className="w-3.5 h-3.5" />
-              Add Connection
+              Test API
             </button>
-          </form>
-        </section>
-      )}
+            <button
+              type="button"
+              disabled={!canSyncSheets || !urlValid || isBusy}
+              onClick={() => void onInitSheets(primaryConn)}
+              className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/85 hover:bg-white border border-blue-200/80 rounded-xl disabled:opacity-45 cursor-pointer whitespace-nowrap"
+            >
+              Init All Tabs
+            </button>
+            <button
+              type="button"
+              disabled={!canSyncSheets || !urlValid || isBusy}
+              onClick={() => void onPullConnection(primaryConn)}
+              className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/85 hover:bg-white border border-blue-200/80 rounded-xl disabled:opacity-45 cursor-pointer whitespace-nowrap"
+            >
+              Pull Sheet
+            </button>
+            <button
+              type="button"
+              disabled={!canSyncSheets || !urlValid || isBusy}
+              onClick={() => void onPushConnection(primaryConn)}
+              className="px-3.5 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl disabled:opacity-45 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`}
+              />
+              Push All Sync
+            </button>
+          </div>
+        </div>
+
+        {/* Auto-Created Tabs inside this Single Google Sheet */}
+        <div className="flex flex-wrap gap-2 pt-1">
+          {AUTO_CREATED_SHEETS.map((sheet) => (
+            <span
+              key={sheet.name}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/80 border border-blue-100 text-[11px] text-slate-700"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <strong className="font-mono text-slate-900">{sheet.name}</strong>
+              <span className="text-slate-400">·</span>
+              <span className="text-slate-500">{sheet.desc}</span>
+            </span>
+          ))}
+        </div>
+
+        {primaryConn.lastMessage && (
+          <p
+            className={`text-xs ${
+              primaryConn.status === 'error'
+                ? 'text-rose-700'
+                : primaryConn.status === 'connected'
+                ? 'text-emerald-700'
+                : 'text-slate-500'
+            }`}
+          >
+            {primaryConn.lastMessage}
+          </p>
+        )}
+
+        {onClearLocalCache && (
+          <div className="pt-3 border-t border-blue-100/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-[11px] text-slate-600">
+              <span className="font-semibold text-slate-800">Browser Cache:</span>{' '}
+              {cachedCounts
+                ? `${cachedCounts.phoneCalls} Phone Call · ${cachedCounts.tasks} Task List · ${cachedCounts.products} Product Collection · ${cachedCounts.callLogs} Call Logs`
+                : 'Stored locally in browser storage'}
+              <span className="block sm:inline sm:ml-2 text-slate-400">
+                (Clearing cache resets local browser rows only; Google Sheet URL &amp; settings stay saved)
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {confirmClearCache ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearCache(false)}
+                    className="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-white border border-slate-200 rounded-xl hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmClearCache(false);
+                      onClearLocalCache();
+                    }}
+                    className="px-3.5 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-xl inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Confirm Clear Cache
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearCache(true)}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50/85 hover:bg-rose-100 border border-rose-200/80 rounded-xl inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Clear Browser Cache Data
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
 
       {/* Deployable Google Apps Script Code (.gs / .js) — Always Ready to Copy or Download */}
       <section className="glass-panel rounded-2xl p-5 sm:p-6 space-y-4">
@@ -511,21 +491,6 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
               )}
             </button>
           </div>
-        </div>
-
-        {/* Auto-Created Sheets Overview Strip */}
-        <div className="flex flex-wrap gap-2">
-          {AUTO_CREATED_SHEETS.map((sheet) => (
-            <span
-              key={sheet.name}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/80 border border-blue-100 text-[11px] text-slate-700"
-            >
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-              <strong className="font-mono text-slate-900">{sheet.name}</strong>
-              <span className="text-slate-400">·</span>
-              <span className="text-slate-500">{sheet.desc}</span>
-            </span>
-          ))}
         </div>
 
         {showScriptCode && (

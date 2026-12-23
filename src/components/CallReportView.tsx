@@ -27,6 +27,7 @@ import {
 import {
   computeMonthlyCallReport,
   createMonthlyCallReportWorkbook,
+  formatPortalDateTime,
   getMonthKeyFromDate,
 } from '../utils/portalLogic';
 
@@ -37,15 +38,7 @@ interface CallReportViewProps {
 }
 
 function formatDateTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso || '—';
-  return date.toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return formatPortalDateTime(iso, '—');
 }
 
 export const CallReportView: React.FC<CallReportViewProps> = ({

@@ -2,42 +2,70 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import {
+  applyDuplicatePatchToProductRecord,
   buildPhoneCallExcelRows,
   buildProductRecordFromTask,
   buildTaskFromPhoneCall,
+  buildUserIdMonthsIndex,
   canUserControlProductRecord,
   composeCustomerAddress,
   computeActiveAlertsForUser,
   computeDashboardMetrics,
   computeMonthlyCallReport,
+  computeUncalledMonthNoticeSummary,
   createDefaultMonthLocks,
   createPhoneCallUploadTemplateWorkbook,
   createPhoneCallWorkbook,
+  createProductCollectionWorkbook,
+  evaluateMarkDoneForReason,
   extractCustIdNumber,
   findDuplicateUsername,
   findOverlappingOfficeRule,
+  findProductMatchesByUsername,
+  findProductUsernameDuplicates,
+  findSameSheetDuplicateUserIds,
+  formatBangladeshMobile,
   formatCustIdRange,
+  formatPortalDate,
+  formatPortalDateTime,
   getNextSerialNumber,
+  getProductEquipmentMicroStatus,
+  getProductEquipmentSummaryStatus,
   getVisiblePhoneCallsForUser,
   getVisibleProductsForUser,
   getVisibleTasksForUser,
   hasPermission,
   isEquipmentPending,
   isMonthSheetLocked,
+  isPhoneCallUncalled,
+  isTaskOwnedByUser,
   isValidAppsScriptUrl,
+  mergeTaskIntoProductRecord,
+  parseEligiblePhoneCallStatus,
+  parseExpDateToTimestamp,
   parsePhoneCallUploadSheet,
+  parseProductCollectionUploadSheet,
   resolveOfficeByCustId,
   sortPhoneCallsByExpDate,
+  toHtmlDateInputValue,
 } from './portalLogic';
 import {
+  DEFAULT_CONNECTIONS,
   DEFAULT_OFFICE_SEQUENCES,
   DEFAULT_ROLES,
   DEFAULT_USERS,
   SEED_CALL_LOGS,
+  SEED_NOTIFICATIONS,
   SEED_PHONE_CALLS,
   SEED_PRODUCTS,
   SEED_TASKS,
 } from '../data/seedData';
+import {
+  TEST_CALL_LOGS as SAMPLE_CALL_LOGS,
+  TEST_PHONE_CALLS as SAMPLE_PHONE_CALLS,
+  TEST_PRODUCTS as SAMPLE_PRODUCTS,
+  TEST_TASKS as SAMPLE_TASKS,
+} from './portalTestFixtures';
 import { PHONE_CALL_EXPORT_HEADERS, PHONE_CALL_SHEET_HEADERS } from '../types/portal';
 
 test('isEquipmentPending treats Pending and empty as pending, Collected/Opened/N/A as resolved', () => {
@@ -50,8 +78,8 @@ test('isEquipmentPending treats Pending and empty as pending, Collected/Opened/N
 });
 
 test('computeDashboardMetrics calculates ONU pending, Fiber pending, top packages, reasons, and 12-month Jan-Dec breakdown', () => {
-  const metrics = computeDashboardMetrics(SEED_PRODUCTS, SEED_PHONE_CALLS);
-  assert.equal(metrics.totalRecords, SEED_PRODUCTS.length);
+  const metrics = computeDashboardMetrics(SAMPLE_PRODUCTS, SAMPLE_PHONE_CALLS);
+  assert.equal(metrics.totalRecords, SAMPLE_PRODUCTS.length);
   assert.equal(metrics.monthlyPending.length, 12);
   assert.equal(metrics.monthlyPending[0].month, 'Jan');
   assert.equal(metrics.monthlyPending[11].month, 'Dec');
@@ -73,16 +101,16 @@ test('computeDashboardMetrics calculates ONU pending, Fiber pending, top package
 });
 
 test('findDuplicateUsername detects duplicates case-insensitively and ignores trimmed whitespace', () => {
-  const dup = findDuplicateUsername(SEED_PHONE_CALLS, '  NET_RAHIM04  ');
+  const dup = findDuplicateUsername(SAMPLE_PHONE_CALLS, '  NET_RAHIM04  ');
   assert.ok(dup);
   assert.equal(dup?.custId, 'CID-10421');
 
   // Excludes self when editing existing record
-  const selfExcluded = findDuplicateUsername(SEED_PHONE_CALLS, 'net_rahim04', 'call-1');
+  const selfExcluded = findDuplicateUsername(SAMPLE_PHONE_CALLS, 'net_rahim04', 'call-1');
   assert.equal(selfExcluded, null);
 
   // Non-existing username returns null
-  const fresh = findDuplicateUsername(SEED_PHONE_CALLS, 'net_brandnew99');
+  const fresh = findDuplicateUsername(SAMPLE_PHONE_CALLS, 'net_brandnew99');
   assert.equal(fresh, null);
 });
 
@@ -99,13 +127,13 @@ test('composeCustomerAddress joins 29-column Google Sheet address fields cleanly
 });
 
 test('Phone Call Excel export leaves 1st row blank, puts headers on 2nd row, and starts data on 3rd row', () => {
-  const rows = buildPhoneCallExcelRows(SEED_PHONE_CALLS);
+  const rows = buildPhoneCallExcelRows(SAMPLE_PHONE_CALLS);
   assert.equal(rows[0].length, 0, 'Row 1 must be completely blank');
   assert.deepEqual(rows[1], [...PHONE_CALL_EXPORT_HEADERS], 'Row 2 must match exact export headers');
   assert.equal(rows[2][3], 'net_rahim04', 'Row 3 must contain the first customer record');
 
   // Verify actual XLSX worksheet cell placement
-  const wb = createPhoneCallWorkbook(SEED_PHONE_CALLS);
+  const wb = createPhoneCallWorkbook(SAMPLE_PHONE_CALLS);
   const ws = wb.Sheets['Phone Call Report'];
   assert.equal(ws['A1'], undefined, 'Cell A1 must be empty');
   assert.equal(ws['A2']?.v, 'Call By', 'Cell A2 must be Call By header');
@@ -115,7 +143,7 @@ test('Phone Call Excel export leaves 1st row blank, puts headers on 2nd row, and
   // Verify formula injection neutralization on text cells while keeping negative balances numeric
   const malicious = [
     {
-      ...SEED_PHONE_CALLS[0],
+      ...SAMPLE_PHONE_CALLS[0],
       firstCallRemarks: '=CMD|calc',
       balance: -1500,
     },
@@ -159,7 +187,7 @@ test('getNextSerialNumber computes next sequential S/L or SN', () => {
 
 test('parsePhoneCallUploadSheet skips Row 1, maps all 29 Row-2 billing columns, and blocks duplicates', () => {
   const wb = createPhoneCallUploadTemplateWorkbook();
-  const parsed = parsePhoneCallUploadSheet(wb, SEED_PHONE_CALLS);
+  const parsed = parsePhoneCallUploadSheet(wb, SAMPLE_PHONE_CALLS);
   assert.equal(parsed.headerRowNumber, 2);
   assert.equal(parsed.matchedHeaders.length, PHONE_CALL_SHEET_HEADERS.length);
   assert.equal(parsed.imported.length, 1);
@@ -176,20 +204,28 @@ test('parsePhoneCallUploadSheet skips Row 1, maps all 29 Row-2 billing columns, 
   assert.ok(row.address.includes('Uttara Sector 7'));
 
   // Re-uploading against existing imported rows blocks duplicates
-  const dupRun = parsePhoneCallUploadSheet(wb, [...SEED_PHONE_CALLS, row]);
+  const dupRun = parsePhoneCallUploadSheet(wb, [...SAMPLE_PHONE_CALLS, row]);
   assert.equal(dupRun.imported.length, 0);
   assert.equal(dupRun.skippedDuplicates, 1);
 });
 
 test('3-stage flow: Phone Call Done -> Task -> Product Collection auto-fills strictly up to Plan', () => {
-  const call = SEED_PHONE_CALLS[0];
-  const task = buildTaskFromPhoneCall(call, 'Sadman Sakib');
+  const call = SAMPLE_PHONE_CALLS[0]; // called by Nusrat Jahan (usr-2)
+  const task = buildTaskFromPhoneCall(call, 'Sadman Sakib', DEFAULT_OFFICE_SEQUENCES, 'usr-5');
   assert.equal(task.username, call.username);
   assert.equal(task.packagePlan, call.packageName);
   assert.equal(task.status, 'pending_assignment');
+  assert.equal(task.callBy, 'Nusrat Jahan');
+  assert.equal(task.callByUserId, 'usr-2');
+
+  // Uncalled row stamps logged-in actor name and user ID
+  const uncalled = SAMPLE_PHONE_CALLS.find((c) => c.id === 'call-5')!;
+  const actorTask = buildTaskFromPhoneCall(uncalled, 'Nusrat Jahan', DEFAULT_OFFICE_SEQUENCES, 'usr-2');
+  assert.equal(actorTask.callBy, 'Nusrat Jahan');
+  assert.equal(actorTask.callByUserId, 'usr-2');
 
   const assignedTech = DEFAULT_USERS[3]; // Hasan Mahmud
-  const decRecords = SEED_PRODUCTS.filter((p) => p.month === 'Dec');
+  const decRecords = SAMPLE_PRODUCTS.filter((p) => p.month === 'Dec');
   const product = buildProductRecordFromTask(
     task,
     'Dec',
@@ -226,7 +262,7 @@ test('1-31 Month Lock locks past months while allowing assigned row user or Mont
   assert.equal(decEval.locked, false);
 
   // pc-jan-1 is assigned to Hasan Mahmud (usr-4)
-  const janAssignedRecord = SEED_PRODUCTS[0];
+  const janAssignedRecord = SAMPLE_PRODUCTS[0];
   const hasan = DEFAULT_USERS.find((u) => u.id === 'usr-4')!;
   const nusrat = DEFAULT_USERS.find((u) => u.id === 'usr-2')!;
   const rafiq = DEFAULT_USERS.find((u) => u.id === 'usr-3')!;
@@ -294,7 +330,7 @@ test('hasPermission honors per-user customPermissions overrides', () => {
 });
 
 test('computeMonthlyCallReport aggregates monthly calls per user accurately', () => {
-  const decReport = computeMonthlyCallReport(SEED_CALL_LOGS, 'Dec', SEED_PHONE_CALLS);
+  const decReport = computeMonthlyCallReport(SAMPLE_CALL_LOGS, 'Dec', SAMPLE_PHONE_CALLS);
   assert.equal(decReport.totalCalls, 5);
   assert.equal(decReport.activeAgents, 3);
   const sadman = decReport.agentStats.find((a) => a.agentName === 'Sadman Sakib');
@@ -302,68 +338,108 @@ test('computeMonthlyCallReport aggregates monthly calls per user accurately', ()
   assert.equal(sadman?.totalCalls, 2);
   assert.equal(sadman?.doneToTaskCount, 1);
 
-  const novReport = computeMonthlyCallReport(SEED_CALL_LOGS, 'Nov', SEED_PHONE_CALLS);
+  const novReport = computeMonthlyCallReport(SAMPLE_CALL_LOGS, 'Nov', SAMPLE_PHONE_CALLS);
   assert.equal(novReport.totalCalls, 1);
   assert.equal(novReport.agentStats[0].agentName, 'Sadman Sakib');
 });
 
-test('Office Cust ID sequence rules resolve Sonadanga (01-3999), Gollamari (4000-5999), Boyra (6000-19999), and detect overlaps', () => {
+test('Cust ID range helpers resolve custom rules and detect overlaps', () => {
   assert.equal(extractCustIdNumber('01'), 1);
   assert.equal(extractCustIdNumber('CID-4440'), 4440);
   assert.equal(formatCustIdRange(1, 3999), '01 – 3999');
 
-  assert.equal(resolveOfficeByCustId('01', DEFAULT_OFFICE_SEQUENCES)?.officeName, 'Sonadanga Office');
-  assert.equal(resolveOfficeByCustId('3999', DEFAULT_OFFICE_SEQUENCES)?.officeName, 'Sonadanga Office');
-  assert.equal(resolveOfficeByCustId('4440', DEFAULT_OFFICE_SEQUENCES)?.officeName, 'Gollamari Office');
-  assert.equal(resolveOfficeByCustId('6604', DEFAULT_OFFICE_SEQUENCES)?.officeName, 'Boyra Office');
-  assert.equal(resolveOfficeByCustId('25000', DEFAULT_OFFICE_SEQUENCES), null);
+  const sampleRules = [
+    {
+      id: 'office-north',
+      officeName: 'North Hub',
+      startCustId: 1,
+      endCustId: 3999,
+      assignedUserIds: ['usr-5'],
+      color: 'blue' as const,
+    },
+    {
+      id: 'office-south',
+      officeName: 'South Hub',
+      startCustId: 4000,
+      endCustId: 5999,
+      assignedUserIds: ['usr-3'],
+      color: 'emerald' as const,
+    },
+  ];
 
-  // Overlap detection catches conflicting Cust ID sequences
-  const overlap = findOverlappingOfficeRule(DEFAULT_OFFICE_SEQUENCES, 3500, 4200);
-  assert.equal(overlap?.officeName, 'Sonadanga Office');
-  assert.equal(findOverlappingOfficeRule(DEFAULT_OFFICE_SEQUENCES, 20000, 25000), null);
+  assert.equal(resolveOfficeByCustId('01', sampleRules)?.officeName, 'North Hub');
+  assert.equal(resolveOfficeByCustId('4440', sampleRules)?.officeName, 'South Hub');
+  assert.equal(resolveOfficeByCustId('25000', sampleRules), null);
+
+  const overlap = findOverlappingOfficeRule(sampleRules, 3500, 4200);
+  assert.equal(overlap?.officeName, 'North Hub');
+  assert.equal(findOverlappingOfficeRule(sampleRules, 20000, 25000), null);
 });
 
-test('3-branch isolation strictly separates Phone Call, Task List, and Product Collection per branch employee', () => {
-  const admin = DEFAULT_USERS.find((u) => u.id === 'usr-1')!; // All Offices
-  const sadman = DEFAULT_USERS.find((u) => u.id === 'usr-5')!; // Sonadanga Office
-  const rafiq = DEFAULT_USERS.find((u) => u.id === 'usr-3')!; // Gollamari Office
-  const nusrat = DEFAULT_USERS.find((u) => u.id === 'usr-2')!; // Boyra Office
+test('Phone Call and Product Collection remain accessible to all active users, while Task List is scoped to the caller (Super Admin sees all)', () => {
+  assert.equal(DEFAULT_OFFICE_SEQUENCES.length, 0);
+  const admin = DEFAULT_USERS.find((u) => u.id === 'usr-1')!;
+  const sadman = DEFAULT_USERS.find((u) => u.id === 'usr-5')!;
+  const rafiq = DEFAULT_USERS.find((u) => u.id === 'usr-3')!;
+  const nusrat = DEFAULT_USERS.find((u) => u.id === 'usr-2')!;
 
-  // Active Phone Call queue excludes archived/completed call-2 (net_sumaiya22)
-  const adminCalls = getVisiblePhoneCallsForUser(SEED_PHONE_CALLS, admin, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
+  const adminCalls = getVisiblePhoneCallsForUser(SAMPLE_PHONE_CALLS, admin, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
   assert.equal(adminCalls.canViewAllOffices, true);
   assert.equal(adminCalls.visibleRecords.length, 5);
 
-  const sadmanCalls = getVisiblePhoneCallsForUser(SEED_PHONE_CALLS, sadman, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
-  assert.equal(sadmanCalls.allowedOffices[0].officeName, 'Sonadanga Office');
-  assert.deepEqual(sadmanCalls.visibleRecords.map((r) => r.custId), ['2512']);
+  const sadmanCalls = getVisiblePhoneCallsForUser(SAMPLE_PHONE_CALLS, sadman, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
+  assert.equal(sadmanCalls.canViewAllOffices, true);
+  assert.equal(sadmanCalls.visibleRecords.length, 5);
 
-  const rafiqCalls = getVisiblePhoneCallsForUser(SEED_PHONE_CALLS, rafiq, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
-  assert.equal(rafiqCalls.allowedOffices[0].officeName, 'Gollamari Office');
-  assert.deepEqual(rafiqCalls.visibleRecords.map((r) => r.custId), ['4440', '5590']);
+  const rafiqCalls = getVisiblePhoneCallsForUser(SAMPLE_PHONE_CALLS, rafiq, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
+  assert.equal(rafiqCalls.visibleRecords.length, 5);
 
-  const nusratCalls = getVisiblePhoneCallsForUser(SEED_PHONE_CALLS, nusrat, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
-  assert.equal(nusratCalls.allowedOffices[0].officeName, 'Boyra Office');
-  assert.deepEqual(nusratCalls.visibleRecords.map((r) => r.custId), ['CID-10421', '6604']);
+  const nusratCalls = getVisiblePhoneCallsForUser(SAMPLE_PHONE_CALLS, nusrat, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
+  assert.equal(nusratCalls.visibleRecords.length, 5);
 
-  // Task List isolation: SEED_TASKS[0] is in Sonadanga Office -> visible to Sadman, hidden from Rafiq & Nusrat
-  assert.equal(getVisibleTasksForUser(SEED_TASKS, sadman, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES).visibleTasks.length, 1);
-  assert.equal(getVisibleTasksForUser(SEED_TASKS, rafiq, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES).visibleTasks.length, 0);
-  assert.equal(getVisibleTasksForUser(SEED_TASKS, nusrat, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES).visibleTasks.length, 0);
+  // SAMPLE_TASKS[0] belongs to Sadman Sakib (usr-5)
+  assert.equal(isTaskOwnedByUser(SAMPLE_TASKS[0], sadman), true);
+  assert.equal(isTaskOwnedByUser(SAMPLE_TASKS[0], nusrat), false);
 
-  // Product Collection isolation: Rafiq only sees Gollamari Office rows
-  const rafiqProds = getVisibleProductsForUser(SEED_PRODUCTS, rafiq, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
-  assert.ok(rafiqProds.visibleProducts.length > 0);
-  assert.ok(rafiqProds.visibleProducts.every((p) => p.officeId === 'office-gollamari'));
+  const sadmanTasks = getVisibleTasksForUser(SAMPLE_TASKS, sadman, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
+  assert.equal(sadmanTasks.isCallerScoped, true);
+  assert.equal(sadmanTasks.visibleTasks.length, 1);
+
+  const nusratTasksBefore = getVisibleTasksForUser(SAMPLE_TASKS, nusrat, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
+  assert.equal(nusratTasksBefore.isCallerScoped, true);
+  assert.equal(nusratTasksBefore.visibleTasks.length, 0);
+
+  const rafiqTasks = getVisibleTasksForUser(SAMPLE_TASKS, rafiq, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
+  assert.equal(rafiqTasks.isCallerScoped, true);
+  assert.equal(rafiqTasks.visibleTasks.length, 0);
+
+  // When Nusrat places a call and marks Done, only Nusrat (and Super Admin) see Nusrat's task
+  const nusratNewTask = buildTaskFromPhoneCall(
+    SAMPLE_PHONE_CALLS[0],
+    nusrat.name,
+    DEFAULT_OFFICE_SEQUENCES,
+    nusrat.id
+  );
+  const allTasks = [nusratNewTask, ...SAMPLE_TASKS];
+  assert.equal(getVisibleTasksForUser(allTasks, nusrat, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES).visibleTasks.length, 1);
+  assert.equal(getVisibleTasksForUser(allTasks, nusrat, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES).visibleTasks[0].callBy, 'Nusrat Jahan');
+  assert.equal(getVisibleTasksForUser(allTasks, sadman, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES).visibleTasks.length, 1);
+  assert.equal(getVisibleTasksForUser(allTasks, sadman, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES).visibleTasks[0].callBy, 'Sadman Sakib');
+
+  const adminTasks = getVisibleTasksForUser(allTasks, admin, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
+  assert.equal(adminTasks.isCallerScoped, false);
+  assert.equal(adminTasks.visibleTasks.length, 2);
+
+  const rafiqProds = getVisibleProductsForUser(SAMPLE_PRODUCTS, rafiq, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES);
+  assert.equal(rafiqProds.visibleProducts.length, SAMPLE_PRODUCTS.length);
 });
 
 test('sortPhoneCallsByExpDate orders chronologically 1 -> 2 -> 3 without jumbling', () => {
   const jumbled = [
-    { ...SEED_PHONE_CALLS[0], id: 'c3', expDate: '2026-01-15' },
-    { ...SEED_PHONE_CALLS[0], id: 'c1', expDate: '2026-01-01' },
-    { ...SEED_PHONE_CALLS[0], id: 'c2', expDate: '2026-01-02' },
-    { ...SEED_PHONE_CALLS[0], id: 'c4', expDate: '2026-01-03' },
+    { ...SAMPLE_PHONE_CALLS[0], id: 'c3', expDate: '2026-01-15' },
+    { ...SAMPLE_PHONE_CALLS[0], id: 'c1', expDate: '2026-01-01' },
+    { ...SAMPLE_PHONE_CALLS[0], id: 'c2', expDate: '2026-01-02' },
+    { ...SAMPLE_PHONE_CALLS[0], id: 'c4', expDate: '2026-01-03' },
   ];
   const sorted = sortPhoneCallsByExpDate(jumbled);
   assert.deepEqual(
@@ -374,23 +450,21 @@ test('sortPhoneCallsByExpDate orders chronologically 1 -> 2 -> 3 without jumblin
 
 test('parsePhoneCallUploadSheet detects both duplicate usernames and existing subscribers missing from upload', () => {
   const wb = createPhoneCallUploadTemplateWorkbook(); // contains net_sample01 on Row 3
-  const parsed = parsePhoneCallUploadSheet(wb, SEED_PHONE_CALLS);
+  const parsed = parsePhoneCallUploadSheet(wb, SAMPLE_PHONE_CALLS);
   assert.equal(parsed.imported.length, 1);
   assert.equal(parsed.skippedDuplicates, 0);
   // Active (non-archived) existing seed subscribers not in the uploaded sheet are flagged as missingFromUpload
   assert.equal(parsed.missingFromUpload.length, 5);
 });
 
-test('computeActiveAlertsForUser surfaces Follow-Up Calls to branch office, No Response to caller, and Turn Off reconnects', () => {
+test('computeActiveAlertsForUser surfaces Follow-Up Calls, No Response recalls, and Turn Off reconnects', () => {
   const dec17 = new Date('2026-12-17T10:00:00Z');
-  const sadman = DEFAULT_USERS.find((u) => u.id === 'usr-5')!; // Sonadanga Office
-  const nusrat = DEFAULT_USERS.find((u) => u.id === 'usr-2')!; // Boyra Office
-  const rafiq = DEFAULT_USERS.find((u) => u.id === 'usr-3')!; // Gollamari Office
+  const sadman = DEFAULT_USERS.find((u) => u.id === 'usr-5')!;
+  const nusrat = DEFAULT_USERS.find((u) => u.id === 'usr-2')!;
 
-  // Sadman (Sonadanga): has his No Response recall (call-3) + Sonadanga Turn Off reconnect (pc-dec-1)
   const sadmanAlerts = computeActiveAlertsForUser(
-    SEED_PHONE_CALLS,
-    SEED_PRODUCTS,
+    SAMPLE_PHONE_CALLS,
+    SAMPLE_PRODUCTS,
     sadman,
     DEFAULT_ROLES,
     DEFAULT_OFFICE_SEQUENCES,
@@ -400,12 +474,11 @@ test('computeActiveAlertsForUser surfaces Follow-Up Calls to branch office, No R
   assert.equal(sadmanAlerts.noResponseRecalls[0].username, 'net_khaled88');
   assert.equal(sadmanAlerts.turnOffReconnects.length, 1);
   assert.equal(sadmanAlerts.turnOffReconnects[0].userId, 'ff_rahim90');
-  assert.equal(sadmanAlerts.dueFollowUps.length, 0); // Boyra follow-up must NOT leak to Sonadanga
+  assert.equal(sadmanAlerts.dueFollowUps.length, 1);
 
-  // Nusrat (Boyra): has Boyra Follow-Up due today (call-1) + her No Response recall (call-6)
   const nusratAlerts = computeActiveAlertsForUser(
-    SEED_PHONE_CALLS,
-    SEED_PRODUCTS,
+    SAMPLE_PHONE_CALLS,
+    SAMPLE_PRODUCTS,
     nusrat,
     DEFAULT_ROLES,
     DEFAULT_OFFICE_SEQUENCES,
@@ -415,15 +488,362 @@ test('computeActiveAlertsForUser surfaces Follow-Up Calls to branch office, No R
   assert.equal(nusratAlerts.dueFollowUps[0].username, 'net_rahim04');
   assert.equal(nusratAlerts.noResponseRecalls.length, 1);
   assert.equal(nusratAlerts.noResponseRecalls[0].username, 'net_monir08');
-
-  // Rafiq (Gollamari): sees zero alerts from Boyra or Sonadanga
-  const rafiqAlerts = computeActiveAlertsForUser(
-    SEED_PHONE_CALLS,
-    SEED_PRODUCTS,
-    rafiq,
-    DEFAULT_ROLES,
-    DEFAULT_OFFICE_SEQUENCES,
-    dec17
-  );
-  assert.equal(rafiqAlerts.totalCount, 0);
 });
+
+test('Apps Script backend uses single "Phone Call" tab, single "Task List" tab, and separate Jan-Dec Product Collection tabs', async () => {
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("const PHONE_CALL_SHEET_NAME = 'Phone Call';"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("const TASK_LIST_SHEET_NAME = 'Task List';"));
+  assert.ok(
+    GOOGLE_APPS_SCRIPT_CODE.includes(
+      "const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];"
+    )
+  );
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("action === 'deleteTask'"));
+});
+
+test('Phone Call upload allows shared Cust ID across distinct Usernames, blocks duplicate Usernames, and never treats Cust ID as Username', () => {
+  const rows = [
+    [],
+    ['SN', 'Cust ID', 'Username', 'Name', 'Package', 'Balance', 'Exp Date', 'Mobile', 'Status'],
+    [10, 'CID-10421', 'net_shared_cust_a', 'Second User Same CustID', '20 Mbps Bronze', -500, '2026-12-20', '01700-000001', 'Expired'],
+    [11, 'CID-10421', 'net_rahim04', 'Duplicate Username Row', '20 Mbps Bronze', -500, '2026-12-20', '01700-000002', 'Expired'],
+    [12, 'CID-10421', '', 'Missing Username Row', '20 Mbps Bronze', -500, '2026-12-20', '01700-000003', 'Expired'],
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Upload');
+
+  const parsed = parsePhoneCallUploadSheet(wb, SAMPLE_PHONE_CALLS, 1);
+  assert.equal(parsed.imported.length, 1);
+  assert.equal(parsed.imported[0].custId, 'CID-10421');
+  assert.equal(parsed.imported[0].username, 'net_shared_cust_a');
+  assert.equal(parsed.skippedDuplicates, 1);
+  assert.deepEqual(parsed.duplicateUsernames, ['net_rahim04']);
+  assert.equal(parsed.skippedMissingUsername, 1);
+});
+
+test('Product Collection duplicate detection distinguishes same-month duplicates vs cross-month (e.g. Jan vs Dec) history', () => {
+  // ff_mahmud01 exists in Jan (SAMPLE_PRODUCTS[0])
+  const crossMonth = findProductUsernameDuplicates(SAMPLE_PRODUCTS, '  FF_MAHMUD01 ', 'Dec');
+  assert.equal(crossMonth.sameMonthMatch, null);
+  assert.equal(crossMonth.otherMonthMatches.length, 1);
+  assert.equal(crossMonth.otherMonthMatches[0].month, 'Jan');
+
+  // ff_rahim90 exists in Dec
+  const sameMonth = findProductUsernameDuplicates(SAMPLE_PRODUCTS, 'ff_rahim90', 'Dec');
+  assert.ok(sameMonth.sameMonthMatch);
+  assert.equal(sameMonth.sameMonthMatch?.month, 'Dec');
+  assert.equal(sameMonth.otherMonthMatches.length, 0);
+
+  // Same-sheet duplicate scanner detects duplicate User IDs on a single month tab
+  const duplicatedProducts = [
+    ...SAMPLE_PRODUCTS,
+    { ...SAMPLE_PRODUCTS[0], id: 'pc-jan-dup', slNo: 99 },
+  ];
+  const groups = findSameSheetDuplicateUserIds(duplicatedProducts, 'Jan');
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].displayUserId, 'ff_mahmud01');
+  assert.equal(groups[0].records.length, 2);
+
+  // Cross-month index tracks all months a User ID appears in
+  const index = buildUserIdMonthsIndex([
+    ...SAMPLE_PRODUCTS,
+    { ...SAMPLE_PRODUCTS[0], id: 'pc-dec-repeat', month: 'Dec', slNo: 99 },
+  ]);
+  assert.deepEqual(index.get('ff_mahmud01'), ['Jan', 'Dec']);
+});
+
+test('parseProductCollectionUploadSheet classifies clean rows, same-month duplicates, cross-month Jan conflicts, and in-file duplicates', () => {
+  const rows = [
+    ['S/L No', 'Cust ID', 'User Name', 'User ID', 'User Address', 'Mobile Number', 'Plan', 'Open By'],
+    [1, 'CID-10421', 'Brand New User', 'ff_brandnew01', 'Uttara', '01700-111111', '20 Mbps Bronze', 'Hasan Mahmud'],
+    [2, 'CID-10421', 'Abdur Rahim', 'ff_rahim90', 'Uttara', '01712-665544', '20 Mbps Bronze', 'Hasan Mahmud'], // exists in Dec (same month)
+    [3, 'CID-99999', 'Mahmudul Hasan', 'ff_mahmud01', 'Uttara', '01711-234501', '20 Mbps Bronze', 'Hasan Mahmud'], // exists in Jan (other month)
+    [4, 'CID-88888', 'In File Dup', 'ff_brandnew01', 'Uttara', '01700-111111', '20 Mbps Bronze', 'Hasan Mahmud'], // duplicate inside upload file
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Dec');
+
+  const parsed = parseProductCollectionUploadSheet(wb, SAMPLE_PRODUCTS, 'Dec', 'Tanvir Rahman', DEFAULT_USERS);
+  assert.equal(parsed.cleanImports.length, 1);
+  assert.equal(parsed.cleanImports[0].userId, 'ff_brandnew01');
+
+  assert.equal(parsed.sameMonthDuplicates.length, 1);
+  assert.equal(parsed.sameMonthDuplicates[0].existing.month, 'Dec');
+
+  assert.equal(parsed.otherMonthConflicts.length, 1);
+  assert.equal(parsed.otherMonthConflicts[0].otherMonthMatches[0].month, 'Jan');
+
+  assert.deepEqual(parsed.inFileDuplicateUserIds, ['ff_brandnew01']);
+
+  // Verify mergeTaskIntoProductRecord updates existing Jan record cleanly without changing ID or month
+  const janExisting = SAMPLE_PRODUCTS[0];
+  const hasan = DEFAULT_USERS.find((u) => u.id === 'usr-4')!;
+  const mergedJan = mergeTaskIntoProductRecord(
+    janExisting,
+    { ...SAMPLE_TASKS[0], username: janExisting.userId, name: janExisting.userName, packagePlan: '50 Mbps Gold' },
+    hasan,
+    'Tanvir Rahman'
+  );
+  assert.equal(mergedJan.id, janExisting.id);
+  assert.equal(mergedJan.month, 'Jan');
+  assert.equal(mergedJan.plan, '50 Mbps Gold');
+});
+
+test('DEFAULT_CONNECTIONS configures a single unified Google Sheet connection', () => {
+  assert.equal(DEFAULT_CONNECTIONS.length, 1);
+  assert.equal(DEFAULT_CONNECTIONS[0].target, 'unified');
+});
+
+test('Application starts with zero mock/seed operational records for live data uploads', () => {
+  assert.equal(SEED_PRODUCTS.length, 0);
+  assert.equal(SEED_PHONE_CALLS.length, 0);
+  assert.equal(SEED_TASKS.length, 0);
+  assert.equal(SEED_CALL_LOGS.length, 0);
+  assert.equal(SEED_NOTIFICATIONS.length, 0);
+});
+
+test('Phone Call upload imports strictly Status = Expired or Lock and skips Active/other rows', () => {
+  assert.equal(parseEligiblePhoneCallStatus('Expired'), 'Expired');
+  assert.equal(parseEligiblePhoneCallStatus('expired'), 'Expired');
+  assert.equal(parseEligiblePhoneCallStatus('Lock'), 'Lock');
+  assert.equal(parseEligiblePhoneCallStatus('Locked'), 'Lock');
+  assert.equal(parseEligiblePhoneCallStatus('Active'), null);
+  assert.equal(parseEligiblePhoneCallStatus('Online'), null);
+  assert.equal(parseEligiblePhoneCallStatus('Unlocked'), null);
+  assert.equal(parseEligiblePhoneCallStatus(''), null);
+
+  const rows = [
+    [],
+    ['SN', 'Cust ID', 'Username', 'Name', 'Package', 'Balance', 'Exp Date', 'Mobile', 'Status'],
+    [1, '101', 'user_active', 'Active User', '20 Mbps Bronze', 0, '2026-12-25', '01700-000001', 'Active'],
+    [2, '102', 'user_expired', 'Expired User', '20 Mbps Bronze', -850, '2026-12-10', '01700-000002', 'Expired'],
+    [3, '103', 'user_lock', 'Locked User', '30 Mbps Silver', -1200, '2026-12-08', '01700-000003', 'Lock'],
+    [4, '104', 'user_online', 'Online User', '30 Mbps Silver', 500, '2026-12-30', '01700-000004', 'Online'],
+    [5, '105', 'user_blank_status', 'Blank Status', '20 Mbps Bronze', 0, '2026-12-15', '01700-000005', ''],
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Upload');
+
+  const parsed = parsePhoneCallUploadSheet(wb, []);
+  assert.equal(parsed.imported.length, 2);
+  assert.deepEqual(
+    parsed.imported.map((r) => [r.username, r.status]),
+    [
+      ['user_expired', 'Expired'],
+      ['user_lock', 'Lock'],
+    ]
+  );
+  assert.equal(parsed.skippedNonEligibleStatus, 3);
+});
+
+test('All sheets, exports, parsers, and Code.gs enforce "12 December 2026" date format consistently', async () => {
+  assert.equal(formatPortalDate('2026-12-12'), '12 December 2026');
+  assert.equal(formatPortalDate('12/12/2026'), '12 December 2026');
+  assert.equal(formatPortalDate('12-01-2026'), '12 January 2026');
+  assert.equal(formatPortalDate('12 December 2026'), '12 December 2026');
+  assert.equal(formatPortalDate('2026-12-05'), '5 December 2026');
+  assert.equal(formatPortalDate(''), '');
+
+  assert.equal(toHtmlDateInputValue('12 December 2026'), '2026-12-12');
+  assert.equal(toHtmlDateInputValue('5 January 2026'), '2026-01-05');
+
+  const tsA = parseExpDateToTimestamp('8 December 2026');
+  const tsB = parseExpDateToTimestamp('12 December 2026');
+  assert.ok(tsA < tsB);
+
+  assert.ok(formatPortalDateTime('2026-12-12 14:30').startsWith('12 December 2026'));
+
+  // Phone Call Excel export formats Exp Date as 12 December 2026
+  const phoneRows = buildPhoneCallExcelRows(SAMPLE_PHONE_CALLS);
+  assert.equal(phoneRows[2][7], '10 December 2026');
+
+  // Product Collection Excel export formats End Date as 12 December 2026
+  const prodWb = createProductCollectionWorkbook('Dec', [SAMPLE_PRODUCTS[SAMPLE_PRODUCTS.length - 1]]);
+  const prodWs = prodWb.Sheets['Dec'];
+  assert.equal(prodWs['I2']?.v, '10 December 2026');
+
+  // Apps Script backend includes "d mmmm yyyy" sheet date formatting across tabs
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("const SHEET_DATE_NUMBER_FORMAT = 'd mmmm yyyy';"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('formatPortalDateForSheet_'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('formatDateColumnsInSheet_'));
+});
+
+test('computeUncalledMonthNoticeSummary caps notice board to latest 2 active months', () => {
+  const base = SAMPLE_PHONE_CALLS[0];
+  const queue = [
+    { ...base, id: 'u-jan-1', month: 'Jan' as const, expDate: '12 January 2026', callBy: '', firstCallRemarks: '', secondCallRemarks: '', lastCalledAt: '', reason: '', doneForTask: false },
+    { ...base, id: 'u-nov-1', month: 'Nov' as const, expDate: '15 November 2026', callBy: '', firstCallRemarks: '', secondCallRemarks: '', lastCalledAt: '', reason: '', doneForTask: false },
+    { ...base, id: 'u-nov-2', month: 'Nov' as const, expDate: '16 November 2026', callBy: '', firstCallRemarks: '', secondCallRemarks: '', lastCalledAt: '', reason: '', doneForTask: false },
+    // Already called -> excluded
+    { ...base, id: 'c-nov-3', month: 'Nov' as const, expDate: '22 November 2026', callBy: 'Nusrat', firstCallRemarks: 'Busy', reason: 'No Response', doneForTask: false },
+    // Dec uncalled -> counted under Dec
+    { ...base, id: 'u-dec-1', month: 'Dec' as const, expDate: '10 December 2026', callBy: '', firstCallRemarks: '', secondCallRemarks: '', lastCalledAt: '', reason: '', doneForTask: false },
+  ];
+  assert.equal(isPhoneCallUncalled(queue[0]), true);
+  assert.equal(isPhoneCallUncalled(queue[3]), false);
+
+  // Default maxMonths=2 returns latest 2 active months (Nov & Dec)
+  const summary = computeUncalledMonthNoticeSummary(queue);
+  assert.deepEqual(summary, [
+    { month: 'Nov', fullMonthName: 'November', uncalledCount: 2 },
+    { month: 'Dec', fullMonthName: 'December', uncalledCount: 1 },
+  ]);
+});
+
+test('findProductMatchesByUsername & getProductEquipmentMicroStatus report ONU/Fiber collection micro-status and support Code.gs batch upserts', async () => {
+  const janSample = {
+    ...SAMPLE_PRODUCTS[0],
+    id: 'pc-match-1',
+    month: 'Nov' as const,
+    userId: 'net_rahim04',
+    onu: 'Collected',
+    fiber: 'Pending',
+    tj: 'Pending',
+  };
+  const decSample = {
+    ...SAMPLE_PRODUCTS[0],
+    id: 'pc-match-2',
+    month: 'Dec' as const,
+    userId: 'NET_KARIM05',
+    onu: 'Collected',
+    fiber: 'Collected',
+    tj: 'Pending',
+  };
+  const pendingSample = {
+    ...SAMPLE_PRODUCTS[0],
+    id: 'pc-match-3',
+    month: 'Dec' as const,
+    userId: 'net_pending01',
+    onu: 'Pending',
+    fiber: 'Pending',
+    tj: 'Pending',
+  };
+
+  const list = [janSample, decSample, pendingSample];
+  assert.equal(
+    getProductEquipmentMicroStatus(findProductMatchesByUsername(list, 'net_rahim04'))?.label,
+    'ONU Collected'
+  );
+  assert.equal(
+    getProductEquipmentMicroStatus(findProductMatchesByUsername(list, 'net_karim05'))?.label,
+    'ONU Collected · Fiber Collected'
+  );
+  assert.equal(
+    getProductEquipmentMicroStatus(findProductMatchesByUsername(list, 'net_pending01'))?.label,
+    'In Collection (Dec) · Pending'
+  );
+  assert.equal(getProductEquipmentMicroStatus(findProductMatchesByUsername(list, 'unknown_user')), null);
+
+  const { GOOGLE_APPS_SCRIPT_CODE, syncAllRecordsToSheet } = await import('../services/appsScriptApi');
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("action === 'upsertPhoneCallsBatch'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("action === 'upsertProductsBatch'"));
+
+  // Empty local cache sync must safely no-op without calling bulkSync
+  const noopRes = await syncAllRecordsToSheet(DEFAULT_CONNECTIONS[0], [], [], [], []);
+  assert.equal(noopRes.ok, true);
+});
+
+test('evaluateMarkDoneForReason enforces Settings Reason Mark-Done rules on both front Done button and Log Call popup', () => {
+  const rules = {
+    'No Response': 'require_second_call' as const,
+    'Follow Up Call': 'block_done' as const,
+    'Discontinue Requested': 'allow_anytime' as const,
+  };
+
+  // Require 2nd Call Step: blocked with only 1st Call Remarks, allowed once both 1st & 2nd remarks exist
+  const onlyFirst = evaluateMarkDoneForReason('No Response', 'Did not pick up', '', rules);
+  assert.equal(onlyFirst.allowed, false);
+  assert.equal(onlyFirst.rule, 'require_second_call');
+
+  const bothSteps = evaluateMarkDoneForReason('No Response', 'Did not pick up', 'Agreed to leave', rules);
+  assert.equal(bothSteps.allowed, true);
+
+  // Block Done Completely: always blocked even with both remarks filled
+  const blocked = evaluateMarkDoneForReason('Follow Up Call', 'Call back', 'Spoke again', rules);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.rule, 'block_done');
+
+  // Allow Anytime: allowed with 1st Call Remarks + Reason
+  const allowed = evaluateMarkDoneForReason('Discontinue Requested', 'Customer relocating', '', rules);
+  assert.equal(allowed.allowed, true);
+});
+
+test('formatBangladeshMobile & Code.gs preserve leading 0 on mobile numbers (1732457380 -> 01732457380)', async () => {
+  assert.equal(formatBangladeshMobile('1732457380'), '01732457380');
+  assert.equal(formatBangladeshMobile(1732457380), '01732457380');
+  assert.equal(formatBangladeshMobile("'01732457380"), '01732457380');
+  assert.equal(formatBangladeshMobile('01732457380'), '01732457380');
+  assert.equal(formatBangladeshMobile('1819-123456'), '01819-123456');
+
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('formatMobileForSheet_'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('formatTextColumnsInSheet_'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("setNumberFormat('@')"));
+});
+
+test('Task List reasonForLeaving transfers to Product Collection and duplicate warning updates existing Jan sheet directly', () => {
+  const staff = DEFAULT_USERS[1];
+  const taskWithReason = {
+    ...SAMPLE_TASKS[0],
+    username: 'jan_repeat_user',
+    name: 'Repeat User',
+    reasonForLeaving: 'Shifted Location',
+  };
+
+  // Non-duplicate path carries chosen Reason for Leaving into new Product Collection record
+  const created = buildProductRecordFromTask(taskWithReason, 'Dec', staff, 'Admin', []);
+  assert.equal(created.month, 'Dec');
+  assert.equal(created.reasonForLeaving, 'Shifted Location');
+
+  // Duplicate in January (Jan) sheet: merge task + apply inline ONU/Fiber/TJ/Adapter/Status update onto Jan
+  const existingJanRecord = {
+    ...SAMPLE_PRODUCTS[0],
+    id: 'pc-jan-existing-1',
+    month: 'Jan' as const,
+    slNo: 7,
+    userId: 'jan_repeat_user',
+    userName: 'Repeat User',
+    onu: 'Pending',
+    fiber: 'Pending',
+    tj: 'Pending',
+    adapter: 'Pending',
+    reasonForLeaving: '',
+  };
+
+  const dupCheck = findProductUsernameDuplicates([existingJanRecord], taskWithReason.username, 'Dec');
+  assert.equal(dupCheck.sameMonthMatch, null);
+  assert.equal(dupCheck.otherMonthMatches.length, 1);
+  assert.equal(dupCheck.otherMonthMatches[0].month, 'Jan');
+
+  const mergedJan = mergeTaskIntoProductRecord(existingJanRecord, taskWithReason, staff, 'Admin');
+  const patchedJan = applyDuplicatePatchToProductRecord(mergedJan, {
+    onu: 'Collected',
+    fiber: 'Collected',
+    tj: 'Collected',
+    adapter: 'N/A',
+    reasonForLeaving: 'Shifted Location',
+    lineCategory: 'Fiber',
+    remarks: 'Collected directly via duplicate modal',
+  });
+
+  // Stays in January sheet (no duplicate Dec row), equipment & status updated
+  assert.equal(patchedJan.month, 'Jan');
+  assert.equal(patchedJan.slNo, 7);
+  assert.equal(patchedJan.onu, 'Collected');
+  assert.equal(patchedJan.fiber, 'Collected');
+  assert.equal(patchedJan.tj, 'Collected');
+  assert.equal(patchedJan.adapter, 'N/A');
+  assert.equal(patchedJan.reasonForLeaving, 'Shifted Location');
+  assert.equal(patchedJan.lineCategory, 'Fiber');
+  assert.equal(patchedJan.remarks, 'Collected directly via duplicate modal');
+
+  const statusSummary = getProductEquipmentSummaryStatus(patchedJan);
+  assert.equal(statusSummary.label, 'All Collected');
+  assert.equal(statusSummary.collectedCount, 4);
+});
+

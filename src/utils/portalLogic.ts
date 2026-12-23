@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import {
   CallLogEntry,
+  DuplicateResolutionPatch,
   MONTHS,
   MonthKey,
   MonthLockSetting,
@@ -12,6 +13,7 @@ import {
   PhoneCallRecord,
   PhoneCallStatus,
   ProductCollectionRecord,
+  ReasonDoneRule,
   RoleDefinition,
   TaskItem,
   UserAccount,
@@ -55,8 +57,41 @@ export interface ParsedPhoneCallUpload {
   unmatchedSheetHeaders: string[];
   imported: PhoneCallRecord[];
   skippedDuplicates: number;
+  skippedMissingUsername: number;
+  skippedNonEligibleStatus: number;
   duplicateUsernames: string[];
   missingFromUpload: PhoneCallRecord[];
+  totalDataRows: number;
+}
+
+export interface ProductDuplicateLookupResult {
+  normalizedUsername: string;
+  sameMonthMatch: ProductCollectionRecord | null;
+  otherMonthMatches: ProductCollectionRecord[];
+}
+
+export interface SameSheetDuplicateGroup {
+  month: MonthKey;
+  normalizedUserId: string;
+  displayUserId: string;
+  records: ProductCollectionRecord[];
+}
+
+export interface ParsedProductCollectionUpload {
+  headerRowNumber: number;
+  matchedHeaders: string[];
+  unmatchedSheetHeaders: string[];
+  cleanImports: ProductCollectionRecord[];
+  sameMonthDuplicates: Array<{
+    incoming: ProductCollectionRecord;
+    existing: ProductCollectionRecord;
+  }>;
+  otherMonthConflicts: Array<{
+    incoming: ProductCollectionRecord;
+    otherMonthMatches: ProductCollectionRecord[];
+  }>;
+  inFileDuplicateUserIds: string[];
+  skippedMissingUserId: number;
   totalDataRows: number;
 }
 
@@ -293,6 +328,10 @@ const PHONE_CALL_HEADER_ALIASES: Record<string, string> = {
   created: 'created',
   createdat: 'created',
   status: 'status',
+  accountstatus: 'status',
+  userstatus: 'status',
+  connectionstatus: 'status',
+  state: 'status',
   flatlevel: 'flatLevel',
   flat: 'flatLevel',
   level: 'flatLevel',
@@ -369,22 +408,286 @@ function parseNumericCell(value: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function formatDateCell(value: unknown): string {
-  if (value === null || value === undefined || value === '') return '';
+export const FULL_MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
+const MONTH_NAME_LOOKUP: Record<string, number> = (() => {
+  const map: Record<string, number> = {};
+  FULL_MONTH_NAMES.forEach((full, idx) => {
+    map[full.toLowerCase()] = idx;
+    map[full.slice(0, 3).toLowerCase()] = idx;
+  });
+  map.sept = 8;
+  return map;
+})();
+
+export interface ParsedDateParts {
+  year: number;
+  monthIdx: number; // 0-11
+  day: number; // 1-31
+  hour?: number;
+  minute?: number;
+}
+
+export function parseDateParts(value: unknown): ParsedDateParts | null {
+  if (value === null || value === undefined || value === '') return null;
+
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null;
+    return {
+      year: value.getFullYear(),
+      monthIdx: value.getMonth(),
+      day: value.getDate(),
+      hour: value.getHours(),
+      minute: value.getMinutes(),
+    };
+  }
+
   if (typeof value === 'number' && value > 20000 && value < 70000) {
     const parsed = XLSX.SSF.parse_date_code(value);
     if (parsed && parsed.y && parsed.m && parsed.d) {
-      const mm = String(parsed.m).padStart(2, '0');
-      const dd = String(parsed.d).padStart(2, '0');
-      if (parsed.H || parsed.M) {
-        const hh = String(parsed.H).padStart(2, '0');
-        const min = String(parsed.M).padStart(2, '0');
-        return `${parsed.y}-${mm}-${dd} ${hh}:${min}`;
-      }
-      return `${parsed.y}-${mm}-${dd}`;
+      return {
+        year: parsed.y,
+        monthIdx: parsed.m - 1,
+        day: parsed.d,
+        hour: parsed.H || parsed.M ? parsed.H || 0 : undefined,
+        minute: parsed.H || parsed.M ? parsed.M || 0 : undefined,
+      };
     }
   }
-  return String(value).trim();
+
+  const raw = String(value).trim();
+  if (!raw) return null;
+
+  // ISO timestamp with timezone offset or Z (e.g. 2026-12-16T09:30:00Z)
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+    const dt = new Date(raw);
+    if (!Number.isNaN(dt.getTime())) {
+      return {
+        year: dt.getFullYear(),
+        monthIdx: dt.getMonth(),
+        day: dt.getDate(),
+        hour: dt.getHours(),
+        minute: dt.getMinutes(),
+      };
+    }
+  }
+
+  // YYYY-MM-DD or YYYY/MM/DD (with optional HH:MM)
+  const ymdMatch = raw.match(
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{2})(?::\d{2})?)?$/
+  );
+  if (ymdMatch) {
+    const year = Number(ymdMatch[1]);
+    const monthIdx = Number(ymdMatch[2]) - 1;
+    const day = Number(ymdMatch[3]);
+    if (monthIdx >= 0 && monthIdx <= 11 && day >= 1 && day <= 31) {
+      return {
+        year,
+        monthIdx,
+        day,
+        hour: ymdMatch[4] !== undefined ? Number(ymdMatch[4]) : undefined,
+        minute: ymdMatch[5] !== undefined ? Number(ymdMatch[5]) : undefined,
+      };
+    }
+  }
+
+  // DD-MM-YYYY or DD/MM/YYYY (with optional HH:MM)
+  const dmyMatch = raw.match(
+    /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[T\s](\d{1,2}):(\d{2})(?::\d{2})?)?$/
+  );
+  if (dmyMatch) {
+    const day = Number(dmyMatch[1]);
+    const monthIdx = Number(dmyMatch[2]) - 1;
+    const year = Number(dmyMatch[3]);
+    if (monthIdx >= 0 && monthIdx <= 11 && day >= 1 && day <= 31) {
+      return {
+        year,
+        monthIdx,
+        day,
+        hour: dmyMatch[4] !== undefined ? Number(dmyMatch[4]) : undefined,
+        minute: dmyMatch[5] !== undefined ? Number(dmyMatch[5]) : undefined,
+      };
+    }
+  }
+
+  // D Month YYYY (e.g. "12 December 2026" or "12 Dec 2026" with optional ", 10:05 AM" or "23:10")
+  const dMonthYMatch = raw.match(
+    /^(\d{1,2})[\s-]+([A-Za-z]+)[\s,-]+(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?)?$/i
+  );
+  if (dMonthYMatch) {
+    const day = Number(dMonthYMatch[1]);
+    const monthIdx = MONTH_NAME_LOOKUP[dMonthYMatch[2].toLowerCase()];
+    const year = Number(dMonthYMatch[3]);
+    if (monthIdx !== undefined && day >= 1 && day <= 31) {
+      let hour = dMonthYMatch[4] !== undefined ? Number(dMonthYMatch[4]) : undefined;
+      const minute = dMonthYMatch[5] !== undefined ? Number(dMonthYMatch[5]) : undefined;
+      const ampm = dMonthYMatch[6]?.toUpperCase();
+      if (hour !== undefined && ampm === 'PM' && hour < 12) hour += 12;
+      if (hour !== undefined && ampm === 'AM' && hour === 12) hour = 0;
+      return { year, monthIdx, day, hour, minute };
+    }
+  }
+
+  // Fallback JS Date.parse
+  const ts = Date.parse(raw);
+  if (!Number.isNaN(ts)) {
+    const dt = new Date(ts);
+    return {
+      year: dt.getFullYear(),
+      monthIdx: dt.getMonth(),
+      day: dt.getDate(),
+      hour: dt.getHours(),
+      minute: dt.getMinutes(),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Formats any supported date input strictly as "12 December 2026" across all sheets & tables.
+ */
+export function formatPortalDate(value: unknown, fallback = ''): string {
+  if (value === null || value === undefined || value === '') return fallback;
+  const parts = parseDateParts(value);
+  if (!parts) return String(value).trim() || fallback;
+  return `${parts.day} ${FULL_MONTH_NAMES[parts.monthIdx]} ${parts.year}`;
+}
+
+/**
+ * Formats a date/timestamp as "12 December 2026, 10:05 AM" when time is present, or "12 December 2026".
+ */
+export function formatPortalDateTime(value: unknown, fallback = ''): string {
+  if (value === null || value === undefined || value === '') return fallback;
+  const parts = parseDateParts(value);
+  if (!parts) return String(value).trim() || fallback;
+  const datePart = `${parts.day} ${FULL_MONTH_NAMES[parts.monthIdx]} ${parts.year}`;
+  if (parts.hour === undefined || parts.minute === undefined) {
+    return datePart;
+  }
+  const period = parts.hour >= 12 ? 'PM' : 'AM';
+  const h12 = parts.hour % 12 || 12;
+  const mm = String(parts.minute).padStart(2, '0');
+  return `${datePart}, ${String(h12).padStart(2, '0')}:${mm} ${period}`;
+}
+
+/**
+ * Converts a stored date ("12 December 2026" or "2026-12-12") to "YYYY-MM-DD" for HTML <input type="date" />.
+ */
+export function toHtmlDateInputValue(value: unknown): string {
+  const parts = parseDateParts(value);
+  if (!parts) return '';
+  const m = String(parts.monthIdx + 1).padStart(2, '0');
+  const d = String(parts.day).padStart(2, '0');
+  return `${parts.year}-${m}-${d}`;
+}
+
+function formatDateCell(value: unknown): string {
+  return formatPortalDate(value);
+}
+
+/**
+ * Normalizes Bangladesh mobile numbers and restores the leading zero (e.g. 1732457380 -> 01732457380)
+ * when spreadsheet parsers or Google Sheets strip leading zeros from numeric cells.
+ */
+export function formatBangladeshMobile(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  const raw = String(value).trim().replace(/^'+/, '');
+  if (!raw) return '';
+  if (/^1[3-9]\d{8}$/.test(raw)) {
+    return `0${raw}`;
+  }
+  if (/^1[3-9]\d{2}[-\s]?\d{6}$/.test(raw)) {
+    return `0${raw}`;
+  }
+  return raw;
+}
+
+export interface ReasonDoneEvaluation {
+  allowed: boolean;
+  rule: ReasonDoneRule;
+  reasonText: string;
+}
+
+export function getReasonDoneRule(
+  reason: string | undefined | null,
+  callReasonRules?: Record<string, ReasonDoneRule>
+): ReasonDoneRule {
+  const trimmed = (reason ?? '').trim();
+  if (!trimmed || !callReasonRules) return 'allow_anytime';
+  if (callReasonRules[trimmed]) return callReasonRules[trimmed];
+  const lower = trimmed.toLowerCase();
+  for (const [key, rule] of Object.entries(callReasonRules)) {
+    if (key.trim().toLowerCase() === lower) {
+      return rule;
+    }
+  }
+  return 'allow_anytime';
+}
+
+/**
+ * Enforces Settings -> Call Reason Mark-Done permissions consistently on both
+ * the Phone Call table "Done" button and the Log Call popup "Mark Done" checkbox.
+ */
+export function evaluateMarkDoneForReason(
+  reason: string | undefined | null,
+  firstCallRemarks: string | undefined | null,
+  secondCallRemarks: string | undefined | null,
+  callReasonRules?: Record<string, ReasonDoneRule>
+): ReasonDoneEvaluation {
+  const trimmedReason = (reason ?? '').trim();
+  const rule = getReasonDoneRule(trimmedReason, callReasonRules);
+  const hasFirst = Boolean((firstCallRemarks ?? '').trim());
+  const hasSecond = Boolean((secondCallRemarks ?? '').trim());
+
+  if (!trimmedReason) {
+    return {
+      allowed: false,
+      rule,
+      reasonText:
+        'Reason and Call Remarks are required before marking Done and moving to Task List.',
+    };
+  }
+
+  if (rule === 'block_done') {
+    return {
+      allowed: false,
+      rule,
+      reasonText: `Mark Done is blocked for "${trimmedReason}" by Settings. Complete follow-up and change Reason first.`,
+    };
+  }
+
+  if (rule === 'require_second_call' && (!hasFirst || !hasSecond)) {
+    return {
+      allowed: false,
+      rule,
+      reasonText: `"${trimmedReason}" requires both 1st Call Remarks and 2nd Call Remarks steps before Mark Done.`,
+    };
+  }
+
+  if (!hasFirst && !hasSecond) {
+    return {
+      allowed: false,
+      rule,
+      reasonText:
+        'Reason and Call Remarks are required before marking Done and moving to Task List.',
+    };
+  }
+
+  return { allowed: true, rule, reasonText: '' };
 }
 
 function scoreHeaderRow(row: unknown[]): number {
@@ -399,32 +702,16 @@ function scoreHeaderRow(row: unknown[]): number {
 
 /**
  * Parses an Exp Date string into a sortable UTC timestamp.
- * Handles YYYY-MM-DD, YYYY/MM/DD, DD/MM/YYYY, DD-MM-YYYY, and ISO strings.
+ * Handles "12 December 2026", YYYY-MM-DD, DD/MM/YYYY, DD-MM-YYYY, and ISO strings.
  */
 export function parseExpDateToTimestamp(expDate: string | undefined | null): number {
   const raw = (expDate ?? '').trim();
   if (!raw) return Number.MAX_SAFE_INTEGER;
-
-  // YYYY-MM-DD or YYYY/MM/DD (optional time suffix)
-  const isoMatch = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
-  if (isoMatch) {
-    const y = Number(isoMatch[1]);
-    const m = Number(isoMatch[2]) - 1;
-    const d = Number(isoMatch[3]);
-    return Date.UTC(y, m, d);
+  const parts = parseDateParts(raw);
+  if (parts) {
+    return Date.UTC(parts.year, parts.monthIdx, parts.day);
   }
-
-  // DD-MM-YYYY or DD/MM/YYYY
-  const dmyMatch = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
-  if (dmyMatch) {
-    const d = Number(dmyMatch[1]);
-    const m = Number(dmyMatch[2]) - 1;
-    const y = Number(dmyMatch[3]);
-    return Date.UTC(y, m, d);
-  }
-
-  const parsed = Date.parse(raw);
-  return Number.isNaN(parsed) ? Number.MAX_SAFE_INTEGER : parsed;
+  return Number.MAX_SAFE_INTEGER;
 }
 
 /**
@@ -457,6 +744,69 @@ export function getPhoneCallMonth(
   return MONTHS[fallbackDate.getMonth()];
 }
 
+export interface UncalledMonthNoticeItem {
+  month: MonthKey;
+  fullMonthName: string;
+  uncalledCount: number;
+}
+
+export function isPhoneCallUncalled(
+  record: Pick<
+    PhoneCallRecord,
+    | 'archivedFromQueue'
+    | 'markedActiveOutside'
+    | 'doneForTask'
+    | 'callBy'
+    | 'firstCallRemarks'
+    | 'secondCallRemarks'
+    | 'lastCalledAt'
+    | 'reason'
+  >
+): boolean {
+  if (record.archivedFromQueue || record.markedActiveOutside || record.doneForTask) {
+    return false;
+  }
+  return (
+    !record.callBy?.trim() &&
+    !record.firstCallRemarks?.trim() &&
+    !record.secondCallRemarks?.trim() &&
+    !record.lastCalledAt?.trim() &&
+    !record.reason?.trim()
+  );
+}
+
+/**
+ * Summarizes remaining uncalled subscribers per month (Jan -> Dec) for the Phone Call Notice Board.
+ * Caps the displayed months to the latest `maxMonths` active months (default 2, e.g. Nov & Dec).
+ */
+export function computeUncalledMonthNoticeSummary(
+  records: PhoneCallRecord[],
+  maxMonths = 2
+): UncalledMonthNoticeItem[] {
+  const counts = new Map<MonthKey, number>();
+  for (const r of records) {
+    if (!isPhoneCallUncalled(r)) continue;
+    const month = getPhoneCallMonth(r);
+    counts.set(month, (counts.get(month) ?? 0) + 1);
+  }
+
+  const summary: UncalledMonthNoticeItem[] = [];
+  MONTHS.forEach((m, idx) => {
+    const count = counts.get(m) ?? 0;
+    if (count > 0) {
+      summary.push({
+        month: m,
+        fullMonthName: FULL_MONTH_NAMES[idx],
+        uncalledCount: count,
+      });
+    }
+  });
+  if (maxMonths > 0 && summary.length > maxMonths) {
+    return summary.slice(-maxMonths);
+  }
+  return summary;
+}
+
 export function isNoResponseReason(reason: string | undefined | null): boolean {
   const norm = (reason ?? '').trim().toLowerCase();
   return norm === 'no response' || norm.includes('no response');
@@ -479,10 +829,29 @@ function getLocalTodayIso(referenceDate: Date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+export function parseEligiblePhoneCallStatus(raw: unknown): PhoneCallStatus | null {
+  const norm = String(raw ?? '').trim().toLowerCase();
+  if (!norm) return null;
+  if (norm === 'expired' || norm === 'expire' || /\bexpired?\b/.test(norm)) {
+    if (norm.includes('not expired') || norm.includes('unexpired')) {
+      return null;
+    }
+    return 'Expired';
+  }
+  if (norm === 'lock' || norm === 'locked' || /\block(ed)?\b/.test(norm)) {
+    if (norm.includes('unlock')) {
+      return null;
+    }
+    return 'Lock';
+  }
+  return null;
+}
+
 /**
  * Parses a Phone Call billing sheet (.xlsx / .csv) with Row-2 header priority:
  * - Row 1 skipped (blank / sheet title), Row 2 contains the 29 billing headers,
  * - Row 3+ contains subscriber records.
+ * - Imports strictly rows whose Status is Expired or Lock (skips Active/Online/other rows).
  * - Blocks duplicate usernames (never overwrites existing records).
  * - Reconciles existing active/previous Expired/Lock subscribers against the uploaded usernames
  *   and flags `missingFromUpload` ("not updated / may have become active — check billing software").
@@ -552,12 +921,16 @@ export function parsePhoneCallUploadSheet(
   });
 
   const existingLower = new Set(
-    existingRecords.map((r) => r.username.trim().toLowerCase())
+    existingRecords
+      .map((r) => r.username.trim().toLowerCase())
+      .filter(Boolean)
   );
   const uploadedUsernamesLower = new Set<string>();
   const imported: PhoneCallRecord[] = [];
   const duplicateUsernames: string[] = [];
   let skippedDuplicates = 0;
+  let skippedMissingUsername = 0;
+  let skippedNonEligibleStatus = 0;
   let totalDataRows = 0;
   let nextSn = getNextSerialNumber(existingRecords);
   const baseTs = Date.now();
@@ -579,23 +952,30 @@ export function parsePhoneCallUploadSheet(
     if (!hasAnyValue) continue;
     totalDataRows += 1;
 
+    // Strictly upload ONLY Expired or Lock subscribers (ignore Active, Online, etc.)
+    const status = parseEligiblePhoneCallStatus(mapped.status);
+    if (!status) {
+      skippedNonEligibleStatus += 1;
+      continue;
+    }
+
+    // Strictly use Username (never fall back to Cust ID — multiple rows may share the same Cust ID)
     const rawUsername = String(mapped.username ?? '').trim();
     const rawName = String(mapped.name ?? '').trim();
-    const effectiveUsername = rawUsername || String(mapped.custId ?? '').trim();
-    if (!effectiveUsername) continue;
+    if (!rawUsername) {
+      skippedMissingUsername += 1;
+      continue;
+    }
 
-    const lowerUser = effectiveUsername.toLowerCase();
+    const lowerUser = rawUsername.toLowerCase();
     uploadedUsernamesLower.add(lowerUser);
 
     if (existingLower.has(lowerUser)) {
       skippedDuplicates += 1;
-      duplicateUsernames.push(effectiveUsername);
+      duplicateUsernames.push(rawUsername);
       continue;
     }
     existingLower.add(lowerUser);
-
-    const rawStatus = String(mapped.status ?? '').trim().toLowerCase();
-    const status: PhoneCallStatus = rawStatus.includes('lock') ? 'Lock' : 'Expired';
 
     const flatLevel = String(mapped.flatLevel ?? '').trim();
     const house = String(mapped.house ?? '').trim();
@@ -611,14 +991,14 @@ export function parsePhoneCallUploadSheet(
       id: `call-imp-${baseTs}-${nextSn}`,
       sn: parsedSn > 0 ? parsedSn : nextSn,
       custId: String(mapped.custId ?? '').trim() || `CID-${nextSn}`,
-      username: effectiveUsername,
-      name: rawName || effectiveUsername,
+      username: rawUsername,
+      name: rawName || rawUsername,
       packageName: String(mapped.packageName ?? '').trim(),
       balance: parseNumericCell(mapped.balance),
       expDate,
       month: getPhoneCallMonth({ expDate }),
       lastLogout: formatDateCell(mapped.lastLogout),
-      mobile: String(mapped.mobile ?? '').trim(),
+      mobile: formatBangladeshMobile(mapped.mobile),
       created: formatDateCell(mapped.created),
       status,
       flatLevel,
@@ -673,6 +1053,8 @@ export function parsePhoneCallUploadSheet(
     unmatchedSheetHeaders,
     imported,
     skippedDuplicates,
+    skippedMissingUsername,
+    skippedNonEligibleStatus,
     duplicateUsernames,
     missingFromUpload,
     totalDataRows,
@@ -693,10 +1075,10 @@ export function createPhoneCallUploadTemplateWorkbook(): XLSX.WorkBook {
       'Sample Subscriber',
       '20 Mbps Bronze',
       -850,
-      '2026-12-15',
-      '2026-12-15 23:10',
+      '15 December 2026',
+      '15 December 2026',
       '01711-000999',
-      '2025-01-10',
+      '10 January 2025',
       'Expired',
       '4B',
       '12',
@@ -712,7 +1094,7 @@ export function createPhoneCallUploadTemplateWorkbook(): XLSX.WorkBook {
       0,
       '15th Monthly',
       'Billing dump sample row',
-      '1994-06-12',
+      '12 June 1994',
       23,
       'Dhaka',
       'Uttara West',
@@ -734,7 +1116,8 @@ export function createPhoneCallUploadTemplateWorkbook(): XLSX.WorkBook {
 export function buildTaskFromPhoneCall(
   record: PhoneCallRecord,
   actorName: string,
-  officeRules: OfficeSequenceRule[] = []
+  officeRules: OfficeSequenceRule[] = [],
+  actorUserId?: string
 ): TaskItem {
   const nowIso = new Date().toISOString();
   const remarksCombined = [record.firstCallRemarks, record.secondCallRemarks]
@@ -742,6 +1125,11 @@ export function buildTaskFromPhoneCall(
     .filter(Boolean)
     .join(' | ');
   const resolvedOffice = resolveOfficeByCustId(record.custId, officeRules);
+  const trimmedCallBy = record.callBy?.trim() ?? '';
+  const resolvedCallBy = trimmedCallBy || actorName;
+  const resolvedCallByUserId = trimmedCallBy
+    ? record.callByUserId
+    : actorUserId;
 
   return {
     id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -758,7 +1146,8 @@ export function buildTaskFromPhoneCall(
     callStatus: record.status,
     callReason: record.reason || 'Follow-up Done',
     callRemarks: remarksCombined || record.remarks || '',
-    callBy: record.callBy || actorName,
+    callBy: resolvedCallBy,
+    callByUserId: resolvedCallByUserId,
     calledAt: record.lastCalledAt || nowIso,
     createdAt: nowIso,
     status: 'pending_assignment',
@@ -776,7 +1165,8 @@ export function buildProductRecordFromTask(
   assignedUser: UserAccount,
   inputBy: string,
   existingMonthRecords: ProductCollectionRecord[],
-  officeRules: OfficeSequenceRule[] = []
+  officeRules: OfficeSequenceRule[] = [],
+  reasonForLeavingOverride?: string
 ): ProductCollectionRecord {
   const nextSl = getNextSerialNumber(existingMonthRecords);
   const resolvedOffice =
@@ -787,6 +1177,7 @@ export function buildProductRecordFromTask(
     (assignedUser.assignedOfficeId
       ? officeRules.find((o) => o.id === assignedUser.assignedOfficeId)
       : null);
+  const chosenReason = (reasonForLeavingOverride ?? task.reasonForLeaving ?? '').trim();
 
   return {
     id: `pc-${targetMonth.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -798,8 +1189,8 @@ export function buildProductRecordFromTask(
     userAddress: task.address,
     mobileNumber: task.mobile,
     plan: task.packagePlan,
-    // Remaining fields after Plan left blank / Pending for assigned user entry:
-    reasonForLeaving: '',
+    // Carry Reason for Leaving chosen during Task List assignment if provided; equipment left Pending
+    reasonForLeaving: chosenReason,
     lineCategory: '',
     endDate: '',
     openingDate: '',
@@ -823,9 +1214,9 @@ export function buildProductRecordFromTask(
 
 export function getMonthKeyFromDate(isoOrDate?: string, fallbackDate: Date = new Date()): MonthKey {
   if (isoOrDate) {
-    const parsed = new Date(isoOrDate);
-    if (!Number.isNaN(parsed.getTime())) {
-      return MONTHS[parsed.getMonth()];
+    const parts = parseDateParts(isoOrDate);
+    if (parts) {
+      return MONTHS[parts.monthIdx];
     }
   }
   return MONTHS[fallbackDate.getMonth()];
@@ -1123,7 +1514,7 @@ export function createMonthlyCallReportWorkbook(
       a.lockCalls,
       a.doneToTaskCount,
       sanitizeExcelCell(a.topReason),
-      sanitizeExcelCell(a.lastCallAt),
+      sanitizeExcelCell(formatPortalDate(a.lastCallAt)),
     ]),
   ];
 
@@ -1141,7 +1532,7 @@ export function createMonthlyCallReportWorkbook(
       '2nd Call Remarks',
     ],
     ...report.filteredLogs.map((l) => [
-      sanitizeExcelCell(l.calledAt),
+      sanitizeExcelCell(formatPortalDate(l.calledAt)),
       l.month,
       sanitizeExcelCell(l.callBy),
       sanitizeExcelCell(l.username),
@@ -1314,21 +1705,11 @@ export function getVisiblePhoneCallsForUser(
     };
   }
 
-  const isAdminAllOffices = hasPermission(user, roles, 'manage_roles');
-  if (isAdminAllOffices) {
-    return {
-      isRestrictedToAssignedOffices: false,
-      canViewAllOffices: true,
-      allowedOffices: officeRules,
-      visibleRecords: pool,
-    };
-  }
-
   return {
-    isRestrictedToAssignedOffices: true,
-    canViewAllOffices: false,
-    allowedOffices: [],
-    visibleRecords: [],
+    isRestrictedToAssignedOffices: false,
+    canViewAllOffices: true,
+    allowedOffices: officeRules,
+    visibleRecords: pool,
   };
 }
 
@@ -1353,7 +1734,23 @@ export function resolveTaskOffice(
 }
 
 /**
- * Strict branch isolation for Stage 2 (Task List): branch employees only see their own branch's tasks.
+ * Checks whether a TaskItem belongs to the given user (by caller user ID or caller name).
+ */
+export function isTaskOwnedByUser(
+  task: TaskItem,
+  user: UserAccount | undefined
+): boolean {
+  if (!user) return false;
+  if (task.callByUserId && user.id) {
+    return task.callByUserId === user.id;
+  }
+  return task.callBy.trim().toLowerCase() === user.name.trim().toLowerCase();
+}
+
+/**
+ * Caller & branch isolation for Stage 2 (Task List):
+ * - Super Admin (`manage_roles`) can oversee all callers' tasks (subject to office rules if configured).
+ * - All other active users strictly see only the tasks in their own caller name (`callBy` / `callByUserId`).
  */
 export function getVisibleTasksForUser(
   tasks: TaskItem[],
@@ -1362,6 +1759,7 @@ export function getVisibleTasksForUser(
   officeRules: OfficeSequenceRule[]
 ): {
   isRestrictedToAssignedOffices: boolean;
+  isCallerScoped: boolean;
   canViewAllOffices: boolean;
   allowedOffices: OfficeSequenceRule[];
   visibleTasks: TaskItem[];
@@ -1369,41 +1767,42 @@ export function getVisibleTasksForUser(
   if (!user || !user.active) {
     return {
       isRestrictedToAssignedOffices: true,
+      isCallerScoped: true,
       canViewAllOffices: false,
       allowedOffices: [],
       visibleTasks: [],
     };
   }
 
+  const isAdmin = hasPermission(user, roles, 'manage_roles');
   const assignedOffices = getUserAssignedOffices(user, officeRules);
+
   if (assignedOffices.length > 0) {
     const allowedIds = new Set(assignedOffices.map((o) => o.id));
     const visibleTasks = tasks.filter((t) => {
       const office = resolveTaskOffice(t, officeRules);
-      return Boolean(office && allowedIds.has(office.id));
+      if (!office || !allowedIds.has(office.id)) return false;
+      return isAdmin ? true : isTaskOwnedByUser(t, user);
     });
     return {
       isRestrictedToAssignedOffices: true,
+      isCallerScoped: !isAdmin,
       canViewAllOffices: false,
       allowedOffices: assignedOffices,
       visibleTasks,
     };
   }
 
-  if (hasPermission(user, roles, 'manage_roles')) {
-    return {
-      isRestrictedToAssignedOffices: false,
-      canViewAllOffices: true,
-      allowedOffices: officeRules,
-      visibleTasks: tasks,
-    };
-  }
+  const visibleTasks = isAdmin
+    ? tasks
+    : tasks.filter((t) => isTaskOwnedByUser(t, user));
 
   return {
-    isRestrictedToAssignedOffices: true,
-    canViewAllOffices: false,
-    allowedOffices: [],
-    visibleTasks: [],
+    isRestrictedToAssignedOffices: false,
+    isCallerScoped: !isAdmin,
+    canViewAllOffices: isAdmin,
+    allowedOffices: officeRules,
+    visibleTasks,
   };
 }
 
@@ -1468,20 +1867,11 @@ export function getVisibleProductsForUser(
     };
   }
 
-  if (hasPermission(user, roles, 'manage_roles')) {
-    return {
-      isRestrictedToAssignedOffices: false,
-      canViewAllOffices: true,
-      allowedOffices: officeRules,
-      visibleProducts: products,
-    };
-  }
-
   return {
-    isRestrictedToAssignedOffices: true,
-    canViewAllOffices: false,
-    allowedOffices: [],
-    visibleProducts: [],
+    isRestrictedToAssignedOffices: false,
+    canViewAllOffices: true,
+    allowedOffices: officeRules,
+    visibleProducts: products,
   };
 }
 
@@ -1523,12 +1913,14 @@ export function computeActiveAlertsForUser(
     (c) => !c.archivedFromQueue && !c.markedActiveOutside
   );
 
+  const todayTs = parseExpDateToTimestamp(todayStr);
+
   const dueFollowUps = activeCalls.filter((call) => {
     if (!isFollowUpReason(call.reason) || !call.followUpDate || call.followUpResolved) {
       return false;
     }
-    if (call.followUpDate > todayStr) return false;
-    if (isAdmin) return true;
+    if (parseExpDateToTimestamp(call.followUpDate) > todayTs) return false;
+    if (isAdmin || userOfficeIds.size === 0) return true;
     const isCaller =
       call.callByUserId === user.id ||
       call.callBy.trim().toLowerCase() === user.name.trim().toLowerCase();
@@ -1552,10 +1944,10 @@ export function computeActiveAlertsForUser(
     }
     const isDueByMonth = prod.reconnectMonth === currentMonth;
     const isDueByDate = Boolean(
-      prod.reconnectCallDate && prod.reconnectCallDate <= todayStr
+      prod.reconnectCallDate && parseExpDateToTimestamp(prod.reconnectCallDate) <= todayTs
     );
     if (!isDueByMonth && !isDueByDate) return false;
-    if (isAdmin) return true;
+    if (isAdmin || userOfficeIds.size === 0) return true;
     const office = resolveProductOffice(prod, officeRules);
     const isSameOffice = Boolean(office && userOfficeIds.has(office.id));
     const isAssignee =
@@ -1580,8 +1972,7 @@ export function computeActiveAlertsForUser(
  * - Row 3+ (index 2+): Customer call records
  */
 export function buildPhoneCallExcelRows(
-  records: PhoneCallRecord[],
-  officeRules: OfficeSequenceRule[] = []
+  records: PhoneCallRecord[]
 ): (string | number)[][] {
   const rows: (string | number)[][] = [];
   // 1st row blank as strictly requested
@@ -1590,33 +1981,48 @@ export function buildPhoneCallExcelRows(
   rows.push([...PHONE_CALL_EXPORT_HEADERS]);
   // 3rd row onward data
   for (const r of records) {
-    const office = resolveOfficeByCustId(r.custId, officeRules);
     rows.push([
       sanitizeExcelCell(r.callBy || ''),
       r.sn,
       sanitizeExcelCell(r.custId),
       sanitizeExcelCell(r.username),
       sanitizeExcelCell(r.name),
-      sanitizeExcelCell(r.mobile),
+      sanitizeExcelCell(formatBangladeshMobile(r.mobile)),
       r.balance,
-      sanitizeExcelCell(r.expDate),
+      sanitizeExcelCell(formatPortalDate(r.expDate)),
       sanitizeExcelCell(composeCustomerAddress(r)),
       sanitizeExcelCell(r.status),
       sanitizeExcelCell(r.firstCallRemarks),
       sanitizeExcelCell(r.secondCallRemarks),
       sanitizeExcelCell(r.reason),
-      sanitizeExcelCell(office?.officeName ?? 'Unassigned'),
     ]);
   }
   return rows;
 }
 
+function enforceWorksheetTextColumn(
+  worksheet: XLSX.WorkSheet,
+  colIndexZeroBased: number,
+  startRowZeroBased: number,
+  totalRows: number
+) {
+  for (let r = startRowZeroBased; r < totalRows; r += 1) {
+    const addr = XLSX.utils.encode_cell({ r, c: colIndexZeroBased });
+    const cell = worksheet[addr];
+    if (cell) {
+      cell.t = 's';
+      cell.z = '@';
+      cell.v = String(cell.v ?? '');
+    }
+  }
+}
+
 export function createPhoneCallWorkbook(
-  records: PhoneCallRecord[],
-  officeRules: OfficeSequenceRule[] = []
+  records: PhoneCallRecord[]
 ): XLSX.WorkBook {
-  const rows = buildPhoneCallExcelRows(records, officeRules);
+  const rows = buildPhoneCallExcelRows(records);
   const worksheet = XLSX.utils.aoa_to_sheet(rows);
+  enforceWorksheetTextColumn(worksheet, 5, 2, rows.length);
   worksheet['!cols'] = [
     { wch: 18 }, // Call By
     { wch: 7 },  // SN
@@ -1625,13 +2031,12 @@ export function createPhoneCallWorkbook(
     { wch: 22 }, // Name
     { wch: 16 }, // Mobile
     { wch: 12 }, // Balance
-    { wch: 14 }, // EXP Date
+    { wch: 20 }, // EXP Date
     { wch: 36 }, // Address
     { wch: 11 }, // Status
     { wch: 28 }, // 1st Call Remarks
     { wch: 28 }, // 2nd Call Remarks
     { wch: 22 }, // Reason
-    { wch: 20 }, // Office
   ];
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Phone Call Report');
@@ -1649,12 +2054,12 @@ export function createProductCollectionWorkbook(
       sanitizeExcelCell(r.userName),
       sanitizeExcelCell(r.userId),
       sanitizeExcelCell(r.userAddress),
-      sanitizeExcelCell(r.mobileNumber),
+      sanitizeExcelCell(formatBangladeshMobile(r.mobileNumber)),
       sanitizeExcelCell(r.plan),
       sanitizeExcelCell(r.reasonForLeaving),
       sanitizeExcelCell(r.lineCategory),
-      sanitizeExcelCell(r.endDate),
-      sanitizeExcelCell(r.openingDate),
+      sanitizeExcelCell(formatPortalDate(r.endDate)),
+      sanitizeExcelCell(formatPortalDate(r.openingDate)),
       sanitizeExcelCell(r.onuSerialNo),
       sanitizeExcelCell(r.onu),
       sanitizeExcelCell(r.fiber),
@@ -1666,6 +2071,7 @@ export function createProductCollectionWorkbook(
     ]);
   }
   const worksheet = XLSX.utils.aoa_to_sheet(rows);
+  enforceWorksheetTextColumn(worksheet, 4, 1, rows.length);
   worksheet['!cols'] = PRODUCT_COLLECTION_HEADERS.map((h) => ({
     wch: Math.max(14, h.length + 4),
   }));
@@ -1721,4 +2127,599 @@ export function getNextSerialNumber(
     if (n > max) max = n;
   }
   return max + 1;
+}
+
+/**
+ * Checks whether a Username (`userId` in Product Collection) already exists on the
+ * target monthly sheet (`sameMonthMatch`) and/or on any other Jan–Dec monthly sheet (`otherMonthMatches`).
+ * Strictly keys by Username (`userId`), never by Cust ID.
+ */
+export function findProductUsernameDuplicates(
+  records: ProductCollectionRecord[],
+  username: string,
+  targetMonth: MonthKey,
+  excludeProductId?: string
+): ProductDuplicateLookupResult {
+  const normalizedUsername = username.trim().toLowerCase();
+  if (!normalizedUsername) {
+    return {
+      normalizedUsername: '',
+      sameMonthMatch: null,
+      otherMonthMatches: [],
+    };
+  }
+
+  let sameMonthMatch: ProductCollectionRecord | null = null;
+  const otherMonthMatches: ProductCollectionRecord[] = [];
+
+  for (const rec of records) {
+    if (excludeProductId && rec.id === excludeProductId) continue;
+    if (rec.userId.trim().toLowerCase() !== normalizedUsername) continue;
+
+    if (rec.month === targetMonth) {
+      if (!sameMonthMatch) {
+        sameMonthMatch = rec;
+      }
+    } else {
+      otherMonthMatches.push(rec);
+    }
+  }
+
+  otherMonthMatches.sort(
+    (a, b) => MONTHS.indexOf(a.month) - MONTHS.indexOf(b.month)
+  );
+
+  return {
+    normalizedUsername,
+    sameMonthMatch,
+    otherMonthMatches,
+  };
+}
+
+/**
+ * Scans Product Collection records (optionally scoped to one month) to detect any
+ * same-sheet duplicate Usernames (`userId`).
+ */
+export function findSameSheetDuplicateUserIds(
+  records: ProductCollectionRecord[],
+  month?: MonthKey
+): SameSheetDuplicateGroup[] {
+  const buckets = new Map<string, ProductCollectionRecord[]>();
+
+  for (const rec of records) {
+    if (month && rec.month !== month) continue;
+    const norm = rec.userId.trim().toLowerCase();
+    if (!norm) continue;
+    const key = `${rec.month}::${norm}`;
+    const list = buckets.get(key) ?? [];
+    list.push(rec);
+    buckets.set(key, list);
+  }
+
+  const groups: SameSheetDuplicateGroup[] = [];
+  buckets.forEach((list, key) => {
+    if (list.length > 1) {
+      const [m, norm] = key.split('::');
+      groups.push({
+        month: m as MonthKey,
+        normalizedUserId: norm,
+        displayUserId: list[0].userId,
+        records: [...list].sort((a, b) => a.slNo - b.slNo),
+      });
+    }
+  });
+
+  return groups.sort(
+    (a, b) =>
+      MONTHS.indexOf(a.month) - MONTHS.indexOf(b.month) ||
+      a.displayUserId.localeCompare(b.displayUserId)
+  );
+}
+
+/**
+ * Maps each normalized `userId` to every MonthKey where that user appears (useful for cross-month badges).
+ */
+export function buildUserIdMonthsIndex(
+  records: ProductCollectionRecord[]
+): Map<string, MonthKey[]> {
+  const map = new Map<string, Set<MonthKey>>();
+  for (const rec of records) {
+    const norm = rec.userId.trim().toLowerCase();
+    if (!norm) continue;
+    if (!map.has(norm)) map.set(norm, new Set());
+    map.get(norm)!.add(rec.month);
+  }
+  const result = new Map<string, MonthKey[]>();
+  map.forEach((set, norm) => {
+    result.set(
+      norm,
+      Array.from(set).sort((a, b) => MONTHS.indexOf(a) - MONTHS.indexOf(b))
+    );
+  });
+  return result;
+}
+
+/**
+ * Updates an existing Product Collection record (same month or prior month) from an Assigned Task
+ * without creating a duplicate row.
+ */
+export function mergeTaskIntoProductRecord(
+  existing: ProductCollectionRecord,
+  task: TaskItem,
+  assignedUser: UserAccount,
+  inputBy: string,
+  officeRules: OfficeSequenceRule[] = []
+): ProductCollectionRecord {
+  const resolvedOffice =
+    (task.officeId
+      ? officeRules.find((o) => o.id === task.officeId)
+      : null) ??
+    resolveOfficeByCustId(task.custId, officeRules) ??
+    (assignedUser.assignedOfficeId
+      ? officeRules.find((o) => o.id === assignedUser.assignedOfficeId)
+      : null);
+
+  const nextTaskReason = (task.reasonForLeaving ?? '').trim();
+
+  return {
+    ...existing,
+    userName: task.name || existing.userName,
+    userId: task.username || existing.userId,
+    userAddress: task.address || existing.userAddress,
+    mobileNumber: task.mobile || existing.mobileNumber,
+    plan: task.packagePlan || existing.plan,
+    reasonForLeaving: nextTaskReason || existing.reasonForLeaving,
+    inputBy,
+    openBy: assignedUser.name || existing.openBy,
+    assignedUserId: assignedUser.id,
+    assignedUserName: assignedUser.name,
+    taskId: task.id,
+    fromTaskAutoFilled: true,
+    officeId: existing.officeId ?? task.officeId ?? resolvedOffice?.id,
+    officeName: existing.officeName ?? task.officeName ?? resolvedOffice?.officeName,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export interface ProductEquipmentSummaryStatus {
+  label: 'All Collected' | 'Partially Collected' | 'Pending Collection';
+  tone: 'emerald' | 'blue' | 'amber';
+  collectedCount: number;
+}
+
+export function getProductEquipmentSummaryStatus(
+  record: Pick<ProductCollectionRecord, 'onu' | 'fiber' | 'tj' | 'adapter'>
+): ProductEquipmentSummaryStatus {
+  const fields = [record.onu, record.fiber, record.tj, record.adapter];
+  const collectedCount = fields.filter((v) => !isEquipmentPending(v)).length;
+  if (collectedCount === 4) {
+    return { label: 'All Collected', tone: 'emerald', collectedCount };
+  }
+  if (collectedCount > 0) {
+    return { label: 'Partially Collected', tone: 'blue', collectedCount };
+  }
+  return { label: 'Pending Collection', tone: 'amber', collectedCount: 0 };
+}
+
+/**
+ * Applies inline edits (ONU, Fiber, TJ, Adapter, Reason for Leaving / Status, Line Category, Remarks)
+ * from the Duplicate Warning popup directly onto an existing monthly Product Collection record.
+ */
+export function applyDuplicatePatchToProductRecord(
+  existing: ProductCollectionRecord,
+  patch: DuplicateResolutionPatch
+): ProductCollectionRecord {
+  const nextReason = patch.reasonForLeaving.trim();
+  const nextRemarks = patch.remarks.trim();
+  const nextLineCategory = patch.lineCategory.trim();
+  const nextOpenBy = patch.openBy?.trim();
+  const turnOffActive = isTurnOffReason(nextReason);
+
+  return {
+    ...existing,
+    onu: patch.onu.trim() || existing.onu,
+    fiber: patch.fiber.trim() || existing.fiber,
+    tj: patch.tj.trim() || existing.tj,
+    adapter: patch.adapter.trim() || existing.adapter,
+    reasonForLeaving: nextReason,
+    lineCategory: nextLineCategory || existing.lineCategory,
+    remarks: nextRemarks,
+    openBy: nextOpenBy || existing.openBy,
+    reconnectMonth: turnOffActive ? existing.reconnectMonth : undefined,
+    reconnectCallDate: turnOffActive ? existing.reconnectCallDate : undefined,
+    reconnectCallCompleted: turnOffActive
+      ? existing.reconnectCallCompleted
+      : undefined,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Merges updated values from an incoming Product Collection entry into an existing record
+ * on the target month sheet, preserving the existing ID, Month, and S/L No.
+ */
+export function mergeProductIntoExisting(
+  existing: ProductCollectionRecord,
+  incoming: ProductCollectionRecord
+): ProductCollectionRecord {
+  const preferNonEmpty = (nextVal: string, prevVal: string) =>
+    nextVal && nextVal.trim() ? nextVal.trim() : prevVal;
+
+  const preferEquipment = (nextVal: string, prevVal: string) => {
+    if (!nextVal || !nextVal.trim()) return prevVal;
+    if (nextVal.trim().toLowerCase() === 'pending' && prevVal && !isEquipmentPending(prevVal)) {
+      return prevVal;
+    }
+    return nextVal.trim();
+  };
+
+  const mergedReason = preferNonEmpty(incoming.reasonForLeaving, existing.reasonForLeaving);
+  const turnOffActive = isTurnOffReason(mergedReason);
+
+  return {
+    ...existing,
+    userName: preferNonEmpty(incoming.userName, existing.userName),
+    userId: preferNonEmpty(incoming.userId, existing.userId),
+    userAddress: preferNonEmpty(incoming.userAddress, existing.userAddress),
+    mobileNumber: preferNonEmpty(incoming.mobileNumber, existing.mobileNumber),
+    plan: preferNonEmpty(incoming.plan, existing.plan),
+    reasonForLeaving: mergedReason,
+    lineCategory: preferNonEmpty(incoming.lineCategory, existing.lineCategory),
+    endDate: preferNonEmpty(incoming.endDate, existing.endDate),
+    openingDate: preferNonEmpty(incoming.openingDate, existing.openingDate),
+    onuSerialNo: preferNonEmpty(incoming.onuSerialNo, existing.onuSerialNo),
+    onu: preferEquipment(incoming.onu, existing.onu),
+    fiber: preferEquipment(incoming.fiber, existing.fiber),
+    tj: preferEquipment(incoming.tj, existing.tj),
+    adapter: preferEquipment(incoming.adapter, existing.adapter),
+    remarks: preferNonEmpty(incoming.remarks, existing.remarks),
+    inputBy: preferNonEmpty(incoming.inputBy, existing.inputBy),
+    openBy: preferNonEmpty(incoming.openBy, existing.openBy),
+    assignedUserId: incoming.assignedUserId ?? existing.assignedUserId,
+    assignedUserName: incoming.assignedUserName ?? existing.assignedUserName,
+    reconnectMonth: turnOffActive
+      ? incoming.reconnectMonth ?? existing.reconnectMonth
+      : undefined,
+    reconnectCallDate: turnOffActive
+      ? incoming.reconnectCallDate ?? existing.reconnectCallDate
+      : undefined,
+    reconnectCallCompleted: turnOffActive
+      ? existing.reconnectCallCompleted ?? false
+      : undefined,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+const PRODUCT_HEADER_ALIASES: Record<string, string> = {
+  slno: 'slNo',
+  sl: 'slNo',
+  sn: 'slNo',
+  serialno: 'slNo',
+  username: 'userName',
+  customername: 'userName',
+  name: 'userName',
+  userid: 'userId',
+  pppoeusername: 'userId',
+  login: 'userId',
+  useraddress: 'userAddress',
+  address: 'userAddress',
+  mobilenumber: 'mobileNumber',
+  mobile: 'mobileNumber',
+  phone: 'mobileNumber',
+  plan: 'plan',
+  package: 'plan',
+  reasonforleaving: 'reasonForLeaving',
+  reason: 'reasonForLeaving',
+  linecategory: 'lineCategory',
+  enddate: 'endDate',
+  openingdate: 'openingDate',
+  onuserialno: 'onuSerialNo',
+  onuserial: 'onuSerialNo',
+  onu: 'onu',
+  fiber: 'fiber',
+  tj: 'tj',
+  adapter: 'adapter',
+  remarks: 'remarks',
+  inputby: 'inputBy',
+  openby: 'openBy',
+};
+
+const PRODUCT_FIELD_LABELS: Record<string, string> = {
+  slNo: 'S/L No',
+  userName: 'User Name',
+  userId: 'User ID',
+  userAddress: 'User Address',
+  mobileNumber: 'Mobile Number',
+  plan: 'Plan',
+  reasonForLeaving: 'Reason for Leaving',
+  lineCategory: 'Line Category',
+  endDate: 'End Date',
+  openingDate: 'Opening Date',
+  onuSerialNo: 'ONU Serial No.',
+  onu: 'ONU',
+  fiber: 'Fiber',
+  tj: 'TJ',
+  adapter: 'Adapter',
+  remarks: 'Remarks',
+  inputBy: 'Input By',
+  openBy: 'Open By',
+};
+
+function scoreProductHeaderRow(row: unknown[]): number {
+  if (!Array.isArray(row)) return 0;
+  const seen = new Set<string>();
+  for (const cell of row) {
+    const field = PRODUCT_HEADER_ALIASES[normalizeHeaderKey(cell)];
+    if (field) seen.add(field);
+  }
+  return seen.size;
+}
+
+/**
+ * Parses an Excel/CSV Product Collection upload sheet for `targetMonth`.
+ * - Strictly enforces Username (`User ID`) uniqueness — `Cust ID` is ignored for duplicate checks.
+ * - Flags in-file duplicate `User ID`s, same-month duplicates (`sameMonthDuplicates`), and
+ *   cross-month duplicates (`otherMonthConflicts`, e.g., user worked in Jan when uploading to Dec).
+ */
+export function parseProductCollectionUploadSheet(
+  workbook: XLSX.WorkBook,
+  existingRecords: ProductCollectionRecord[],
+  targetMonth: MonthKey,
+  inputBy: string,
+  users: UserAccount[] = []
+): ParsedProductCollectionUpload {
+  const sheetName = workbook.SheetNames[0];
+  const sheet = workbook.Sheets[sheetName];
+  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+    header: 1,
+    defval: '',
+    blankrows: true,
+  });
+
+  let headerIndex = 0;
+  let bestScore = -1;
+  const scanLimit = Math.min(matrix.length, 6);
+  for (let i = 0; i < scanLimit; i += 1) {
+    const score = scoreProductHeaderRow(matrix[i] ?? []);
+    if (score > bestScore) {
+      bestScore = score;
+      headerIndex = i;
+    }
+  }
+
+  const headerRow = matrix[headerIndex] ?? [];
+  const colIndexToField = new Map<number, string>();
+  const matchedHeadersSet = new Set<string>();
+  const unmatchedSheetHeaders: string[] = [];
+
+  headerRow.forEach((rawHeader, idx) => {
+    const label = String(rawHeader ?? '').trim();
+    if (!label) return;
+    const normKey = normalizeHeaderKey(label);
+    let field = PRODUCT_HEADER_ALIASES[normKey];
+    const isExactSingleWordUsername = label.toLowerCase() === 'username';
+    if (normKey === 'username' && !isExactSingleWordUsername) {
+      field = 'userName';
+    }
+    if (field) {
+      colIndexToField.set(idx, field);
+      matchedHeadersSet.add(PRODUCT_FIELD_LABELS[field] ?? label);
+    } else {
+      unmatchedSheetHeaders.push(label);
+    }
+  });
+
+  // If no explicit "User ID" column exists, map single-word "Username" column strictly to userId
+  const hasExplicitUserId = Array.from(colIndexToField.values()).includes('userId');
+  if (!hasExplicitUserId) {
+    headerRow.forEach((rawHeader, idx) => {
+      const label = String(rawHeader ?? '').trim();
+      if (label.toLowerCase() === 'username') {
+        colIndexToField.set(idx, 'userId');
+        matchedHeadersSet.add('User ID');
+      }
+    });
+  }
+
+  const seenInFileLower = new Set<string>();
+  const inFileDuplicateUserIds: string[] = [];
+  const cleanImports: ProductCollectionRecord[] = [];
+  const sameMonthDuplicates: ParsedProductCollectionUpload['sameMonthDuplicates'] = [];
+  const otherMonthConflicts: ParsedProductCollectionUpload['otherMonthConflicts'] = [];
+  let skippedMissingUserId = 0;
+  let totalDataRows = 0;
+
+  const targetMonthExisting = existingRecords.filter((r) => r.month === targetMonth);
+  let nextSl = getNextSerialNumber(targetMonthExisting);
+  const baseTs = Date.now();
+
+  for (let rowIdx = headerIndex + 1; rowIdx < matrix.length; rowIdx += 1) {
+    const rawRow = matrix[rowIdx];
+    if (!Array.isArray(rawRow)) continue;
+
+    const mapped: Record<string, unknown> = {};
+    let hasAnyValue = false;
+    colIndexToField.forEach((field, colIdx) => {
+      const val = rawRow[colIdx];
+      if (val !== '' && val !== null && val !== undefined) {
+        hasAnyValue = true;
+      }
+      mapped[field] = val ?? '';
+    });
+
+    if (!hasAnyValue) continue;
+    totalDataRows += 1;
+
+    // Strictly use User ID / Username (never Cust ID)
+    const rawUserId = String(mapped.userId ?? '').trim();
+    if (!rawUserId) {
+      skippedMissingUserId += 1;
+      continue;
+    }
+
+    const normUserId = rawUserId.toLowerCase();
+    if (seenInFileLower.has(normUserId)) {
+      inFileDuplicateUserIds.push(rawUserId);
+      continue;
+    }
+    seenInFileLower.add(normUserId);
+
+    const openByName = String(mapped.openBy ?? '').trim();
+    const matchedStaff = openByName
+      ? users.find((u) => u.name.trim().toLowerCase() === openByName.toLowerCase())
+      : undefined;
+    const parsedSl = parseNumericCell(mapped.slNo);
+
+    const candidate: ProductCollectionRecord = {
+      id: `pc-${targetMonth.toLowerCase()}-imp-${baseTs}-${rowIdx}`,
+      month: targetMonth,
+      slNo: parsedSl > 0 ? parsedSl : nextSl,
+      userName: String(mapped.userName ?? '').trim() || rawUserId,
+      userId: rawUserId,
+      userAddress: String(mapped.userAddress ?? '').trim(),
+      mobileNumber: formatBangladeshMobile(mapped.mobileNumber),
+      plan: String(mapped.plan ?? '').trim() || 'Unspecified',
+      reasonForLeaving: String(mapped.reasonForLeaving ?? '').trim(),
+      lineCategory: String(mapped.lineCategory ?? '').trim(),
+      endDate: formatDateCell(mapped.endDate),
+      openingDate: formatDateCell(mapped.openingDate),
+      onuSerialNo: String(mapped.onuSerialNo ?? '').trim(),
+      onu: String(mapped.onu ?? '').trim() || 'Pending',
+      fiber: String(mapped.fiber ?? '').trim() || 'Pending',
+      tj: String(mapped.tj ?? '').trim() || 'Pending',
+      adapter: String(mapped.adapter ?? '').trim() || 'Pending',
+      remarks: String(mapped.remarks ?? '').trim(),
+      inputBy: String(mapped.inputBy ?? '').trim() || inputBy,
+      openBy: openByName,
+      assignedUserId: matchedStaff?.id,
+      assignedUserName: openByName || undefined,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const dupLookup = findProductUsernameDuplicates(
+      existingRecords,
+      rawUserId,
+      targetMonth
+    );
+
+    if (dupLookup.sameMonthMatch) {
+      sameMonthDuplicates.push({
+        incoming: candidate,
+        existing: dupLookup.sameMonthMatch,
+      });
+    } else if (dupLookup.otherMonthMatches.length > 0) {
+      otherMonthConflicts.push({
+        incoming: candidate,
+        otherMonthMatches: dupLookup.otherMonthMatches,
+      });
+    } else {
+      cleanImports.push(candidate);
+      nextSl += 1;
+    }
+  }
+
+  return {
+    headerRowNumber: headerIndex + 1,
+    matchedHeaders: Array.from(matchedHeadersSet),
+    unmatchedSheetHeaders,
+    cleanImports,
+    sameMonthDuplicates,
+    otherMonthConflicts,
+    inFileDuplicateUserIds,
+    skippedMissingUserId,
+    totalDataRows,
+  };
+}
+
+export function createProductCollectionUploadTemplateWorkbook(
+  month: MonthKey = 'Dec'
+): XLSX.WorkBook {
+  const rows: (string | number)[][] = [
+    [...PRODUCT_COLLECTION_HEADERS],
+    [
+      1,
+      'Sample Customer',
+      'ff_sample01',
+      'House 12, Road 4, Uttara',
+      '01711-000111',
+      '20 Mbps Bronze',
+      'Shifted Location',
+      'Fiber',
+      '15 December 2026',
+      '',
+      'ZTEGC901A999',
+      'Pending',
+      'Pending',
+      'Pending',
+      'Pending',
+      'Sample upload row',
+      'Tanvir Rahman',
+      'Hasan Mahmud',
+    ],
+  ];
+  const worksheet = XLSX.utils.aoa_to_sheet(rows);
+  worksheet['!cols'] = PRODUCT_COLLECTION_HEADERS.map((h) => ({
+    wch: Math.max(14, h.length + 4),
+  }));
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, month);
+  return workbook;
+}
+
+export interface ProductEquipmentMicroStatus {
+  label: string;
+  hasCollected: boolean;
+  onuCollected: boolean;
+  fiberCollected: boolean;
+  latestMonth: MonthKey;
+}
+
+/**
+ * Finds all Product Collection rows (Jan-Dec) matching a Phone Call subscriber username (case-insensitive).
+ * Results are ordered with most recent month first (Dec -> Jan).
+ */
+export function findProductMatchesByUsername(
+  products: ProductCollectionRecord[],
+  username: string
+): ProductCollectionRecord[] {
+  const target = username.trim().toLowerCase();
+  if (!target) return [];
+  return products
+    .filter((p) => p.userId.trim().toLowerCase() === target)
+    .sort((a, b) => MONTHS.indexOf(b.month) - MONTHS.indexOf(a.month));
+}
+
+/**
+ * Summarizes ONU / Fiber collection status for a matched Product Collection subscriber
+ * to display a compact badge beneath Username in the Phone Call queue.
+ */
+export function getProductEquipmentMicroStatus(
+  matches: ProductCollectionRecord[]
+): ProductEquipmentMicroStatus | null {
+  if (!matches || matches.length === 0) return null;
+  const primary = matches[0];
+  const onuCollected = matches.some((m) => !isEquipmentPending(m.onu));
+  const fiberCollected = matches.some((m) => !isEquipmentPending(m.fiber));
+
+  const collectedParts: string[] = [];
+  if (onuCollected) collectedParts.push('ONU Collected');
+  if (fiberCollected) collectedParts.push('Fiber Collected');
+
+  if (collectedParts.length > 0) {
+    return {
+      label: collectedParts.join(' · '),
+      hasCollected: true,
+      onuCollected,
+      fiberCollected,
+      latestMonth: primary.month,
+    };
+  }
+
+  return {
+    label: `In Collection (${primary.month}) · Pending`,
+    hasCollected: false,
+    onuCollected: false,
+    fiberCollected: false,
+    latestMonth: primary.month,
+  };
 }

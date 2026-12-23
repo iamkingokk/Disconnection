@@ -24,16 +24,29 @@ import {
   NavTab,
   NotificationCategory,
   NotificationItem,
+  OfficeSequenceRule,
+  PhoneCallRecord,
+  ProductCollectionRecord,
   RoleDefinition,
   UserAccount,
 } from '../types/portal';
+import {
+  ActivePortalAlerts,
+  formatPortalDateTime,
+} from '../utils/portalLogic';
 import { WebPushPermissionState } from '../utils/webPush';
+import { ActiveCallRemindersPanel } from './LiveAlertsBanner';
 
 interface SideNavProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   pendingTaskCount: number;
   connectedSheetsCount: number;
+  activeAlerts: ActivePortalAlerts;
+  officeRules: OfficeSequenceRule[];
+  onCallSubscriberNow: (callRecord: PhoneCallRecord) => void;
+  onCompleteTurnOffReconnect: (productId: string) => void;
+  onJumpToReconnectRecord: (product: ProductCollectionRecord) => void;
   notifications: NotificationItem[];
   onMarkRead: (id: string) => void;
   onMarkAllRead: () => void;
@@ -63,14 +76,7 @@ const NAV_ITEMS: {
 ];
 
 function formatRelativeTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return formatPortalDateTime(iso);
 }
 
 export const SideNav: React.FC<SideNavProps> = ({
@@ -78,6 +84,11 @@ export const SideNav: React.FC<SideNavProps> = ({
   onSelectTab,
   pendingTaskCount,
   connectedSheetsCount,
+  activeAlerts,
+  officeRules,
+  onCallSubscriberNow,
+  onCompleteTurnOffReconnect,
+  onJumpToReconnectRecord,
   notifications,
   onMarkRead,
   onMarkAllRead,
@@ -92,11 +103,14 @@ export const SideNav: React.FC<SideNavProps> = ({
   onSwitchUser,
 }) => {
   const [collapsed, setCollapsed] = useState(false);
+  const [remindersOpen, setRemindersOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifFilter, setNotifFilter] = useState<'all' | NotificationCategory>('all');
   const [accountOpen, setAccountOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  const desktopRemindersRef = useRef<HTMLDivElement>(null);
+  const mobileRemindersRef = useRef<HTMLDivElement>(null);
   const desktopNotifRef = useRef<HTMLDivElement>(null);
   const mobileNotifRef = useRef<HTMLDivElement>(null);
   const desktopAccountRef = useRef<HTMLDivElement>(null);
@@ -108,6 +122,13 @@ export const SideNav: React.FC<SideNavProps> = ({
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node;
+      const inReminders =
+        desktopRemindersRef.current?.contains(target) ||
+        mobileRemindersRef.current?.contains(target);
+      if (!inReminders) {
+        setRemindersOpen(false);
+      }
+
       const inNotif =
         desktopNotifRef.current?.contains(target) ||
         mobileNotifRef.current?.contains(target);
@@ -125,6 +146,7 @@ export const SideNav: React.FC<SideNavProps> = ({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        setRemindersOpen(false);
         setNotifOpen(false);
         setAccountOpen(false);
         setMobileMenuOpen(false);
@@ -489,14 +511,95 @@ export const SideNav: React.FC<SideNavProps> = ({
           })}
         </nav>
 
-        {/* Zone 3: Notifications + Active Account Switcher */}
+        {/* Zone 3: Active Call Reminders + Notifications + Active Account Switcher */}
         <div className="border-t border-blue-100/80 p-3 flex flex-col gap-2">
+          {/* Active Call Reminders */}
+          <div className="relative" ref={desktopRemindersRef}>
+            <button
+              type="button"
+              onClick={() => {
+                setRemindersOpen((prev) => !prev);
+                setNotifOpen(false);
+                setAccountOpen(false);
+              }}
+              aria-label={`Active Call Reminders${
+                activeAlerts.totalCount > 0 ? `, ${activeAlerts.totalCount} active` : ''
+              }`}
+              aria-expanded={remindersOpen}
+              title={
+                collapsed
+                  ? `Call Reminders (${activeAlerts.totalCount} active)`
+                  : undefined
+              }
+              className={`relative w-full rounded-xl flex items-center transition-colors cursor-pointer ${
+                collapsed
+                  ? 'h-10 justify-center'
+                  : 'px-3 py-2.5 justify-between gap-2'
+              } ${
+                remindersOpen
+                  ? 'bg-amber-100 text-amber-950 border border-amber-300/90 shadow-xs'
+                  : activeAlerts.totalCount > 0
+                  ? 'bg-amber-50/90 hover:bg-amber-100/80 text-amber-900 border border-amber-200/80'
+                  : 'text-slate-700 hover:bg-blue-50/90 hover:text-[#0071e3]'
+              }`}
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                <span className="relative shrink-0">
+                  <BellRing
+                    className={`w-[18px] h-[18px] ${
+                      activeAlerts.totalCount > 0 ? 'text-amber-600' : ''
+                    }`}
+                  />
+                  {activeAlerts.totalCount > 0 && !collapsed && (
+                    <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
+                  )}
+                </span>
+                {!collapsed && (
+                  <span className="text-sm font-medium truncate">
+                    Call Reminders
+                  </span>
+                )}
+              </span>
+
+              {activeAlerts.totalCount > 0 ? (
+                collapsed ? (
+                  <span className="absolute top-1.5 right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white text-[10px] font-semibold font-mono tabular-nums flex items-center justify-center">
+                    {activeAlerts.totalCount > 99 ? '99+' : activeAlerts.totalCount}
+                  </span>
+                ) : (
+                  <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-amber-500 text-white text-[11px] font-semibold font-mono tabular-nums flex items-center justify-center shrink-0">
+                    {activeAlerts.totalCount > 99 ? '99+' : activeAlerts.totalCount}
+                  </span>
+                )
+              ) : (
+                !collapsed && (
+                  <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-slate-100 text-slate-500 text-[11px] font-mono tabular-nums flex items-center justify-center shrink-0">
+                    0
+                  </span>
+                )
+              )}
+            </button>
+
+            {remindersOpen && (
+              <ActiveCallRemindersPanel
+                alerts={activeAlerts}
+                officeRules={officeRules}
+                positionClass="absolute left-full bottom-0 ml-3 w-[430px] max-w-[calc(100vw-110px)]"
+                onCallSubscriberNow={onCallSubscriberNow}
+                onCompleteTurnOffReconnect={onCompleteTurnOffReconnect}
+                onJumpToReconnectRecord={onJumpToReconnectRecord}
+                onClose={() => setRemindersOpen(false)}
+              />
+            )}
+          </div>
+
           {/* Notification Bell */}
           <div className="relative" ref={desktopNotifRef}>
             <button
               type="button"
               onClick={() => {
                 setNotifOpen((prev) => !prev);
+                setRemindersOpen(false);
                 setAccountOpen(false);
               }}
               aria-label={`Notifications${unreadCount > 0 ? `, ${unreadCount} unread` : ''}`}
@@ -545,6 +648,7 @@ export const SideNav: React.FC<SideNavProps> = ({
               type="button"
               onClick={() => {
                 setAccountOpen((prev) => !prev);
+                setRemindersOpen(false);
                 setNotifOpen(false);
               }}
               aria-label={`Active account: ${activeUser.name}`}
@@ -590,6 +694,7 @@ export const SideNav: React.FC<SideNavProps> = ({
               type="button"
               onClick={() => {
                 setMobileMenuOpen(true);
+                setRemindersOpen(false);
                 setNotifOpen(false);
                 setAccountOpen(false);
               }}
@@ -612,11 +717,51 @@ export const SideNav: React.FC<SideNavProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <div className="relative" ref={mobileRemindersRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setRemindersOpen((prev) => !prev);
+                  setNotifOpen(false);
+                  setAccountOpen(false);
+                }}
+                aria-label={`Active Call Reminders${
+                  activeAlerts.totalCount > 0 ? `, ${activeAlerts.totalCount} active` : ''
+                }`}
+                aria-expanded={remindersOpen}
+                className={`relative h-9 w-9 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                  activeAlerts.totalCount > 0
+                    ? 'text-amber-600 bg-amber-50/90 hover:bg-amber-100'
+                    : 'text-slate-700 hover:bg-blue-50/90 hover:text-[#0071e3]'
+                }`}
+              >
+                <BellRing className="w-[18px] h-[18px]" />
+                {activeAlerts.totalCount > 0 && (
+                  <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white text-[10px] font-semibold font-mono tabular-nums flex items-center justify-center">
+                    {activeAlerts.totalCount > 99 ? '99+' : activeAlerts.totalCount}
+                  </span>
+                )}
+              </button>
+
+              {remindersOpen && (
+                <ActiveCallRemindersPanel
+                  alerts={activeAlerts}
+                  officeRules={officeRules}
+                  positionClass="fixed left-3 right-3 top-16"
+                  onCallSubscriberNow={onCallSubscriberNow}
+                  onCompleteTurnOffReconnect={onCompleteTurnOffReconnect}
+                  onJumpToReconnectRecord={onJumpToReconnectRecord}
+                  onClose={() => setRemindersOpen(false)}
+                />
+              )}
+            </div>
+
             <div className="relative" ref={mobileNotifRef}>
               <button
                 type="button"
                 onClick={() => {
                   setNotifOpen((prev) => !prev);
+                  setRemindersOpen(false);
                   setAccountOpen(false);
                 }}
                 aria-label={`Notifications${unreadCount > 0 ? `, ${unreadCount} unread` : ''}`}
@@ -640,6 +785,7 @@ export const SideNav: React.FC<SideNavProps> = ({
                 type="button"
                 onClick={() => {
                   setAccountOpen((prev) => !prev);
+                  setRemindersOpen(false);
                   setNotifOpen(false);
                 }}
                 aria-label={`Active account: ${activeUser.name}`}
@@ -742,7 +888,38 @@ export const SideNav: React.FC<SideNavProps> = ({
               })}
             </nav>
 
-            <div className="p-3 border-t border-blue-100/80">
+            <div className="p-3 border-t border-blue-100/80 space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setRemindersOpen(true);
+                }}
+                className={`w-full px-3 py-2.5 rounded-xl flex items-center justify-between gap-2 text-xs font-semibold transition-colors cursor-pointer ${
+                  activeAlerts.totalCount > 0
+                    ? 'bg-amber-50/95 border border-amber-200/80 text-amber-900'
+                    : 'bg-slate-50 border border-slate-200/70 text-slate-700'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <BellRing
+                    className={`w-4 h-4 ${
+                      activeAlerts.totalCount > 0 ? 'text-amber-600' : 'text-slate-500'
+                    }`}
+                  />
+                  Call Reminders
+                </span>
+                <span
+                  className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-mono tabular-nums flex items-center justify-center ${
+                    activeAlerts.totalCount > 0
+                      ? 'bg-amber-500 text-white'
+                      : 'bg-slate-200 text-slate-600'
+                  }`}
+                >
+                  {activeAlerts.totalCount}
+                </span>
+              </button>
+
               <div className="px-3 py-2.5 rounded-xl bg-blue-50/70 border border-blue-100 flex items-center gap-2.5">
                 <span className="h-8 w-8 rounded-full bg-[#0071e3] text-white text-xs font-semibold flex items-center justify-center shrink-0">
                   {initials}
