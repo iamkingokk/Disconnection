@@ -99,7 +99,33 @@ export interface ActivePortalAlerts {
   dueFollowUps: PhoneCallRecord[];
   noResponseRecalls: PhoneCallRecord[];
   turnOffReconnects: ProductCollectionRecord[];
+  pendingProductReminders: ProductCollectionRecord[];
   totalCount: number;
+}
+
+export type CallReminderType =
+  | 'follow_up'
+  | 'no_response'
+  | 'turn_off'
+  | 'pending_product';
+
+export interface UnifiedCallReminderItem {
+  id: string;
+  type: CallReminderType;
+  isDue: boolean;
+  customerName: string;
+  username: string;
+  mobile: string;
+  plan: string;
+  callBy: string;
+  callByUserId?: string;
+  scheduledDate: string;
+  scheduledMonth?: MonthKey;
+  reasonOrDetail: string;
+  productMonth?: MonthKey;
+  pendingEquipmentList?: string[];
+  phoneCallRecord?: PhoneCallRecord;
+  productRecord?: ProductCollectionRecord;
 }
 
 export interface MonthLockEvaluation {
@@ -167,6 +193,20 @@ export function isEquipmentPending(status: string | undefined | null): boolean {
     return true;
   }
   return !COMPLETED_STATUSES.has(normalized);
+}
+
+/**
+ * Determines whether any of ONU, Fiber, TJ, or Adapter is still pending on a Product Collection record.
+ */
+export function isProductEquipmentAnyPending(
+  record: Pick<ProductCollectionRecord, 'onu' | 'fiber' | 'tj' | 'adapter'>
+): boolean {
+  return (
+    isEquipmentPending(record.onu) ||
+    isEquipmentPending(record.fiber) ||
+    isEquipmentPending(record.tj) ||
+    isEquipmentPending(record.adapter)
+  );
 }
 
 export function computeDashboardMetrics(
@@ -1178,6 +1218,16 @@ export function buildProductRecordFromTask(
       ? officeRules.find((o) => o.id === assignedUser.assignedOfficeId)
       : null);
   const chosenReason = (reasonForLeavingOverride ?? task.reasonForLeaving ?? '').trim();
+  const isTurnOff = isTurnOffReason(chosenReason);
+  const formattedReconnectDate =
+    isTurnOff && task.reconnectCallDate
+      ? formatPortalDate(task.reconnectCallDate)
+      : '';
+  const resolvedReconnectMonth =
+    isTurnOff
+      ? task.reconnectMonth ??
+        (formattedReconnectDate ? getMonthKeyFromDate(formattedReconnectDate) : targetMonth)
+      : undefined;
 
   return {
     id: `pc-${targetMonth.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -1209,6 +1259,13 @@ export function buildProductRecordFromTask(
     fromTaskAutoFilled: true,
     officeId: task.officeId ?? resolvedOffice?.id,
     officeName: task.officeName ?? resolvedOffice?.officeName,
+    ...(isTurnOff
+      ? {
+          reconnectMonth: resolvedReconnectMonth,
+          reconnectCallDate: formattedReconnectDate || undefined,
+          reconnectCallCompleted: false,
+        }
+      : {}),
   };
 }
 
@@ -1897,6 +1954,7 @@ export function computeActiveAlertsForUser(
       dueFollowUps: [],
       noResponseRecalls: [],
       turnOffReconnects: [],
+      pendingProductReminders: [],
       totalCount: 0,
     };
   }
@@ -1956,13 +2014,179 @@ export function computeActiveAlertsForUser(
     return isSameOffice || isAssignee;
   });
 
+  const pendingProductReminders = products.filter((prod) => {
+    if (!isProductEquipmentAnyPending(prod)) return false;
+    if (!prod.pendingFollowUpDate) return false;
+    if (parseExpDateToTimestamp(prod.pendingFollowUpDate) > todayTs) return false;
+    if (isAdmin) return true;
+    const callerNorm = (prod.pendingCallBy || prod.openBy || '').trim().toLowerCase();
+    return (
+      callerNorm === user.name.trim().toLowerCase() ||
+      prod.assignedUserId === user.id
+    );
+  });
+
   return {
     dueFollowUps,
     noResponseRecalls,
     turnOffReconnects,
+    pendingProductReminders,
     totalCount:
-      dueFollowUps.length + noResponseRecalls.length + turnOffReconnects.length,
+      dueFollowUps.length +
+      noResponseRecalls.length +
+      turnOffReconnects.length +
+      pendingProductReminders.length,
   };
+}
+
+/**
+ * Builds the complete caller-scoped Call Reminders feed (both Due Now and Upcoming Scheduled)
+ * across Follow-Up Calls, No Response Call-Agains, Turn Off Reconnects, and Pending Product Callbacks.
+ */
+export function computeAllCallRemindersForUser(
+  phoneCalls: PhoneCallRecord[],
+  products: ProductCollectionRecord[],
+  user: UserAccount | undefined,
+  roles: RoleDefinition[],
+  _officeRules: OfficeSequenceRule[] = [],
+  referenceDate: Date = new Date()
+): UnifiedCallReminderItem[] {
+  if (!user || !user.active) return [];
+
+  const isAdmin = hasPermission(user, roles, 'manage_roles');
+  const todayStr = getLocalTodayIso(referenceDate);
+  const todayTs = parseExpDateToTimestamp(todayStr);
+  const currentMonth = MONTHS[referenceDate.getMonth()];
+  const userNameNorm = user.name.trim().toLowerCase();
+
+  const matchesCaller = (callBy?: string, callByUserId?: string) => {
+    if (isAdmin) return true;
+    if (callByUserId && user.id) return callByUserId === user.id;
+    return (callBy ?? '').trim().toLowerCase() === userNameNorm;
+  };
+
+  const items: UnifiedCallReminderItem[] = [];
+  const activeCalls = phoneCalls.filter(
+    (c) => !c.archivedFromQueue && !c.markedActiveOutside
+  );
+
+  for (const call of activeCalls) {
+    if (isFollowUpReason(call.reason) && call.followUpDate && !call.followUpResolved) {
+      if (matchesCaller(call.callBy, call.callByUserId)) {
+        const ts = parseExpDateToTimestamp(call.followUpDate);
+        items.push({
+          id: `rem-fu-${call.id}`,
+          type: 'follow_up',
+          isDue: ts <= todayTs,
+          customerName: call.name,
+          username: call.username,
+          mobile: call.mobile,
+          plan: call.packageName,
+          callBy: call.callBy || 'Unassigned',
+          callByUserId: call.callByUserId,
+          scheduledDate: formatPortalDate(call.followUpDate),
+          reasonOrDetail:
+            call.secondCallRemarks || call.firstCallRemarks || call.reason,
+          phoneCallRecord: call,
+        });
+      }
+    }
+
+    if (call.needsRecall && isNoResponseReason(call.reason)) {
+      if (matchesCaller(call.callBy, call.callByUserId)) {
+        items.push({
+          id: `rem-nr-${call.id}`,
+          type: 'no_response',
+          isDue: true,
+          customerName: call.name,
+          username: call.username,
+          mobile: call.mobile,
+          plan: call.packageName,
+          callBy: call.callBy || 'Unassigned',
+          callByUserId: call.callByUserId,
+          scheduledDate: formatPortalDate(call.lastCalledAt) || 'Call Again',
+          reasonOrDetail:
+            call.secondCallRemarks || call.firstCallRemarks || 'No pickup — Call again',
+          phoneCallRecord: call,
+        });
+      }
+    }
+  }
+
+  for (const prod of products) {
+    if (isTurnOffReason(prod.reasonForLeaving) && !prod.reconnectCallCompleted) {
+      const callerLabel = prod.inputBy || prod.openBy || prod.assignedUserName || '';
+      const isMine =
+        isAdmin ||
+        prod.assignedUserId === user.id ||
+        callerLabel.trim().toLowerCase() === userNameNorm ||
+        prod.openBy.trim().toLowerCase() === userNameNorm;
+      if (isMine) {
+        const isDueByMonth = prod.reconnectMonth === currentMonth;
+        const isDueByDate = Boolean(
+          prod.reconnectCallDate && parseExpDateToTimestamp(prod.reconnectCallDate) <= todayTs
+        );
+        items.push({
+          id: `rem-to-${prod.id}`,
+          type: 'turn_off',
+          isDue: isDueByMonth || isDueByDate,
+          customerName: prod.userName,
+          username: prod.userId,
+          mobile: prod.mobileNumber,
+          plan: prod.plan,
+          callBy: callerLabel || 'Unassigned',
+          callByUserId: prod.assignedUserId,
+          scheduledDate: prod.reconnectCallDate
+            ? formatPortalDate(prod.reconnectCallDate)
+            : prod.reconnectMonth || prod.month,
+          scheduledMonth: prod.reconnectMonth,
+          productMonth: prod.month,
+          reasonOrDetail:
+            prod.remarks ||
+            `Turn Off Reconnect (${prod.reconnectMonth || prod.month})`,
+          productRecord: prod,
+        });
+      }
+    }
+
+    if (isProductEquipmentAnyPending(prod) && prod.pendingFollowUpDate) {
+      const callerLabel = prod.pendingCallBy || prod.inputBy || prod.openBy || '';
+      const isMine =
+        isAdmin ||
+        callerLabel.trim().toLowerCase() === userNameNorm ||
+        prod.assignedUserId === user.id;
+      if (isMine) {
+        const pendingList: string[] = [];
+        if (isEquipmentPending(prod.onu)) pendingList.push('ONU');
+        if (isEquipmentPending(prod.fiber)) pendingList.push('Fiber');
+        if (isEquipmentPending(prod.tj)) pendingList.push('TJ');
+        if (isEquipmentPending(prod.adapter)) pendingList.push('Adapter');
+        const ts = parseExpDateToTimestamp(prod.pendingFollowUpDate);
+        items.push({
+          id: `rem-pp-${prod.id}`,
+          type: 'pending_product',
+          isDue: ts <= todayTs,
+          customerName: prod.userName,
+          username: prod.userId,
+          mobile: prod.mobileNumber,
+          plan: prod.plan,
+          callBy: callerLabel || 'Unassigned',
+          scheduledDate: formatPortalDate(prod.pendingFollowUpDate),
+          productMonth: prod.month,
+          pendingEquipmentList: pendingList,
+          reasonOrDetail:
+            prod.pendingCallRemarks ||
+            `Pending: ${pendingList.join(', ')} (${prod.month} sheet)`,
+          productRecord: prod,
+        });
+      }
+    }
+  }
+
+  return items.sort((a, b) => {
+    if (a.isDue !== b.isDue) return a.isDue ? -1 : 1;
+    return parseExpDateToTimestamp(a.scheduledDate) - parseExpDateToTimestamp(b.scheduledDate);
+  });
 }
 
 /**
@@ -2260,6 +2484,12 @@ export function mergeTaskIntoProductRecord(
       : null);
 
   const nextTaskReason = (task.reasonForLeaving ?? '').trim();
+  const resolvedReason = nextTaskReason || existing.reasonForLeaving;
+  const isTurnOff = isTurnOffReason(resolvedReason);
+  const formattedReconnectDate =
+    isTurnOff && task.reconnectCallDate
+      ? formatPortalDate(task.reconnectCallDate)
+      : existing.reconnectCallDate;
 
   return {
     ...existing,
@@ -2268,7 +2498,7 @@ export function mergeTaskIntoProductRecord(
     userAddress: task.address || existing.userAddress,
     mobileNumber: task.mobile || existing.mobileNumber,
     plan: task.packagePlan || existing.plan,
-    reasonForLeaving: nextTaskReason || existing.reasonForLeaving,
+    reasonForLeaving: resolvedReason,
     inputBy,
     openBy: assignedUser.name || existing.openBy,
     assignedUserId: assignedUser.id,
@@ -2277,6 +2507,17 @@ export function mergeTaskIntoProductRecord(
     fromTaskAutoFilled: true,
     officeId: existing.officeId ?? task.officeId ?? resolvedOffice?.id,
     officeName: existing.officeName ?? task.officeName ?? resolvedOffice?.officeName,
+    ...(isTurnOff
+      ? {
+          reconnectMonth: task.reconnectMonth ?? existing.reconnectMonth,
+          reconnectCallDate: formattedReconnectDate || undefined,
+          reconnectCallCompleted: false,
+        }
+      : {
+          reconnectMonth: undefined,
+          reconnectCallDate: undefined,
+          reconnectCallCompleted: undefined,
+        }),
     updatedAt: new Date().toISOString(),
   };
 }

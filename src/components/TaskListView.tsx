@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Building2,
   Calendar,
+  CalendarClock,
   ClipboardList,
   Eye,
   Lock,
@@ -27,10 +28,12 @@ import {
   UserAccount,
 } from '../types/portal';
 import {
+  formatPortalDate,
   formatPortalDateTime,
   getVisibleTasksForUser,
   isMonthSheetLocked,
   isTaskOwnedByUser,
+  isTurnOffReason,
   resolveTaskOffice,
 } from '../utils/portalLogic';
 
@@ -59,7 +62,9 @@ interface TaskListViewProps {
     taskId: string,
     assignedUserId: string,
     targetMonth: MonthKey,
-    reasonForLeaving?: string
+    reasonForLeaving?: string,
+    reconnectMonth?: MonthKey,
+    reconnectCallDate?: string
   ) => void;
   onJumpToPhoneCall: () => void;
 }
@@ -90,10 +95,20 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   const [draftReasonsForLeaving, setDraftReasonsForLeaving] = useState<
     Record<string, string>
   >({});
+  const [draftReconnectMonths, setDraftReconnectMonths] = useState<
+    Record<string, MonthKey>
+  >({});
+  const [draftReconnectDates, setDraftReconnectDates] = useState<
+    Record<string, string>
+  >({});
+  const [turnOffDateErrorTaskId, setTurnOffDateErrorTaskId] = useState<string | null>(
+    null
+  );
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
 
   // Sheet Month ALWAYS follows the current running calendar month
   const runningMonth: MonthKey = MONTHS[new Date().getMonth()];
+  const defaultNextMonth: MonthKey = MONTHS[(new Date().getMonth() + 1) % 12];
   const runningMonthLock = useMemo(
     () => isMonthSheetLocked(runningMonth, monthLocks),
     [runningMonth, monthLocks]
@@ -594,26 +609,84 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                         </span>
                       </td>
 
-                      <td className="py-3 px-3 whitespace-nowrap">
-                        <select
-                          aria-label={`Reason for leaving for ${task.username}`}
-                          disabled={!canManageTasks}
-                          value={selectedReasonForLeaving}
-                          onChange={(e) =>
-                            setDraftReasonsForLeaving((prev) => ({
-                              ...prev,
-                              [task.id]: e.target.value,
-                            }))
-                          }
-                          className="glass-input px-2.5 py-1.5 text-xs rounded-lg text-slate-800 w-[154px]"
-                        >
-                          <option value="">Select Reason...</option>
-                          {categories.reasonsForLeaving.map((r) => (
-                            <option key={r} value={r}>
-                              {r}
-                            </option>
-                          ))}
-                        </select>
+                      <td className="py-3 px-3">
+                        <div className="space-y-1.5">
+                          <select
+                            aria-label={`Reason for leaving for ${task.username}`}
+                            disabled={!canManageTasks}
+                            value={selectedReasonForLeaving}
+                            onChange={(e) => {
+                              const nextReason = e.target.value;
+                              setDraftReasonsForLeaving((prev) => ({
+                                ...prev,
+                                [task.id]: nextReason,
+                              }));
+                              setTurnOffDateErrorTaskId((prev) =>
+                                prev === task.id ? null : prev
+                              );
+                            }}
+                            className="glass-input px-2.5 py-1.5 text-xs rounded-lg text-slate-800 w-[164px]"
+                          >
+                            <option value="">Select Reason...</option>
+                            {categories.reasonsForLeaving.map((r) => (
+                              <option key={r} value={r}>
+                                {r}
+                              </option>
+                            ))}
+                          </select>
+                          {isTurnOffReason(selectedReasonForLeaving) && (
+                            <div className="flex flex-col gap-1 p-1.5 rounded-lg bg-blue-50/90 border border-blue-200/80 w-[164px]">
+                              <div className="flex items-center justify-between gap-1 text-[10px] font-semibold text-[#0071e3]">
+                                <span className="inline-flex items-center gap-1">
+                                  <CalendarClock className="w-3 h-3" />
+                                  Reconnect Date
+                                </span>
+                                <select
+                                  aria-label={`Reconnect month for ${task.username}`}
+                                  disabled={!canManageTasks}
+                                  value={
+                                    draftReconnectMonths[task.id] ??
+                                    task.reconnectMonth ??
+                                    defaultNextMonth
+                                  }
+                                  onChange={(e) =>
+                                    setDraftReconnectMonths((prev) => ({
+                                      ...prev,
+                                      [task.id]: e.target.value as MonthKey,
+                                    }))
+                                  }
+                                  className="bg-white border border-blue-200 rounded px-1 py-0.5 text-[10px] font-semibold text-slate-800"
+                                >
+                                  {MONTHS.map((m) => (
+                                    <option key={m} value={m}>
+                                      {m}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <input
+                                type="date"
+                                aria-label={`Reconnect call date for ${task.username}`}
+                                disabled={!canManageTasks}
+                                value={draftReconnectDates[task.id] ?? ''}
+                                onChange={(e) => {
+                                  setDraftReconnectDates((prev) => ({
+                                    ...prev,
+                                    [task.id]: e.target.value,
+                                  }));
+                                  setTurnOffDateErrorTaskId((prev) =>
+                                    prev === task.id ? null : prev
+                                  );
+                                }}
+                                className={`bg-white border rounded px-1.5 py-1 text-[11px] font-mono text-slate-800 w-full ${
+                                  turnOffDateErrorTaskId === task.id
+                                    ? 'border-rose-500 ring-1 ring-rose-400'
+                                    : 'border-blue-200'
+                                }`}
+                              />
+                            </div>
+                          )}
+                        </div>
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
@@ -652,14 +725,27 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                           <button
                             type="button"
                             disabled={!canManageTasks || !selectedAssignee}
-                            onClick={() =>
+                            onClick={() => {
+                              const turnOff = isTurnOffReason(selectedReasonForLeaving);
+                              const chosenDate = (draftReconnectDates[task.id] ?? '').trim();
+                              if (turnOff && !chosenDate) {
+                                setTurnOffDateErrorTaskId(task.id);
+                                setDetailTaskId(task.id);
+                                return;
+                              }
+                              const chosenMonth =
+                                draftReconnectMonths[task.id] ??
+                                task.reconnectMonth ??
+                                defaultNextMonth;
                               onAssignTaskToCollection(
                                 task.id,
                                 selectedAssignee,
                                 runningMonth,
-                                selectedReasonForLeaving
-                              )
-                            }
+                                selectedReasonForLeaving,
+                                turnOff ? chosenMonth : undefined,
+                                turnOff ? formatPortalDate(chosenDate) : undefined
+                              );
+                            }}
                             className="px-2.5 py-1.5 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-lg shadow-xs transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
                           >
                             <Send className="w-3.5 h-3.5" />
@@ -837,12 +923,16 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                         <select
                           disabled={!canManageTasks}
                           value={selectedReasonForLeaving}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const nextReason = e.target.value;
                             setDraftReasonsForLeaving((prev) => ({
                               ...prev,
-                              [detailTask.id]: e.target.value,
-                            }))
-                          }
+                              [detailTask.id]: nextReason,
+                            }));
+                            setTurnOffDateErrorTaskId((prev) =>
+                              prev === detailTask.id ? null : prev
+                            );
+                          }}
                           className="glass-input w-full px-3 py-2 text-xs rounded-xl text-slate-800"
                         >
                           <option value="">Select Reason...</option>
@@ -863,6 +953,77 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                         </div>
                       </div>
                     </div>
+
+                    {isTurnOffReason(selectedReasonForLeaving) && (
+                      <div className="rounded-xl bg-blue-50/85 border border-blue-200 p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-xs font-bold text-[#0071e3] flex items-center gap-1.5">
+                            <CalendarClock className="w-4 h-4" />
+                            Turn Off — Reconnection Call Reminder Schedule
+                          </p>
+                          <span className="text-[11px] font-semibold text-blue-800">
+                            Shows in Call Reminders &amp; Web Push
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                              Reconnect Target Month
+                            </label>
+                            <select
+                              disabled={!canManageTasks}
+                              value={
+                                draftReconnectMonths[detailTask.id] ??
+                                detailTask.reconnectMonth ??
+                                defaultNextMonth
+                              }
+                              onChange={(e) =>
+                                setDraftReconnectMonths((prev) => ({
+                                  ...prev,
+                                  [detailTask.id]: e.target.value as MonthKey,
+                                }))
+                              }
+                              className="glass-input w-full px-3 py-2 text-xs rounded-xl text-slate-800"
+                            >
+                              {MONTHS.map((m) => (
+                                <option key={m} value={m}>
+                                  {m}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                              Reconnect Call Date *
+                            </label>
+                            <input
+                              type="date"
+                              disabled={!canManageTasks}
+                              value={draftReconnectDates[detailTask.id] ?? ''}
+                              onChange={(e) => {
+                                setDraftReconnectDates((prev) => ({
+                                  ...prev,
+                                  [detailTask.id]: e.target.value,
+                                }));
+                                setTurnOffDateErrorTaskId((prev) =>
+                                  prev === detailTask.id ? null : prev
+                                );
+                              }}
+                              className={`glass-input w-full px-3 py-2 text-xs rounded-xl font-mono text-slate-800 ${
+                                turnOffDateErrorTaskId === detailTask.id
+                                  ? 'border-rose-500 ring-1 ring-rose-400'
+                                  : ''
+                              }`}
+                            />
+                          </div>
+                        </div>
+                        {turnOffDateErrorTaskId === detailTask.id && (
+                          <p className="text-[11px] font-semibold text-rose-700">
+                            Please select a Reconnect Call Date for Turn Off before assigning.
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -878,11 +1039,23 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                     type="button"
                     disabled={!canManageTasks || !selectedAssignee}
                     onClick={() => {
+                      const turnOff = isTurnOffReason(selectedReasonForLeaving);
+                      const chosenDate = (draftReconnectDates[detailTask.id] ?? '').trim();
+                      if (turnOff && !chosenDate) {
+                        setTurnOffDateErrorTaskId(detailTask.id);
+                        return;
+                      }
+                      const chosenMonth =
+                        draftReconnectMonths[detailTask.id] ??
+                        detailTask.reconnectMonth ??
+                        defaultNextMonth;
                       onAssignTaskToCollection(
                         detailTask.id,
                         selectedAssignee,
                         runningMonth,
-                        selectedReasonForLeaving
+                        selectedReasonForLeaving,
+                        turnOff ? chosenMonth : undefined,
+                        turnOff ? formatPortalDate(chosenDate) : undefined
                       );
                       setDetailTaskId(null);
                     }}

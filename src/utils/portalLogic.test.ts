@@ -10,6 +10,7 @@ import {
   canUserControlProductRecord,
   composeCustomerAddress,
   computeActiveAlertsForUser,
+  computeAllCallRemindersForUser,
   computeDashboardMetrics,
   computeMonthlyCallReport,
   computeUncalledMonthNoticeSummary,
@@ -38,6 +39,7 @@ import {
   isEquipmentPending,
   isMonthSheetLocked,
   isPhoneCallUncalled,
+  isProductEquipmentAnyPending,
   isTaskOwnedByUser,
   isValidAppsScriptUrl,
   mergeTaskIntoProductRecord,
@@ -846,4 +848,170 @@ test('Task List reasonForLeaving transfers to Product Collection and duplicate w
   assert.equal(statusSummary.label, 'All Collected');
   assert.equal(statusSummary.collectedCount, 4);
 });
+
+test('isProductEquipmentAnyPending identifies Pending Product rows across ONU, Fiber, TJ, and Adapter by month', () => {
+  const collectedRow = {
+    ...SAMPLE_PRODUCTS[0],
+    id: 'pp-ok-1',
+    month: 'Nov' as const,
+    onu: 'Collected',
+    fiber: 'Collected',
+    tj: 'N/A',
+    adapter: 'Collected',
+  };
+  const pendingAdapterRow = {
+    ...SAMPLE_PRODUCTS[0],
+    id: 'pp-pend-1',
+    month: 'Jan' as const,
+    onu: 'Collected',
+    fiber: 'Collected',
+    tj: 'Collected',
+    adapter: 'Pending',
+  };
+  const pendingOnuRow = {
+    ...SAMPLE_PRODUCTS[0],
+    id: 'pp-pend-2',
+    month: 'Dec' as const,
+    onu: 'Pending',
+    fiber: 'Collected',
+    tj: 'Collected',
+    adapter: 'N/A',
+  };
+
+  assert.equal(isProductEquipmentAnyPending(collectedRow), false);
+  assert.equal(isProductEquipmentAnyPending(pendingAdapterRow), true);
+  assert.equal(isProductEquipmentAnyPending(pendingOnuRow), true);
+
+  const pendingOnly = [collectedRow, pendingAdapterRow, pendingOnuRow].filter(isProductEquipmentAnyPending);
+  assert.deepEqual(pendingOnly.map((r) => `${r.month}:${r.id}`), ['Jan:pp-pend-1', 'Dec:pp-pend-2']);
+});
+
+test('Task List Turn Off reason carries reconnectMonth & formatted reconnectCallDate into Product Collection', () => {
+  const staff = DEFAULT_USERS[1];
+  const turnOffTask = {
+    ...SAMPLE_TASKS[0],
+    username: 'turnoff_user_01',
+    name: 'Turn Off Subscriber',
+    reasonForLeaving: 'Turn Off',
+    reconnectMonth: 'Feb' as const,
+    reconnectCallDate: '2026-02-18',
+  };
+
+  const created = buildProductRecordFromTask(turnOffTask, 'Dec', staff, 'Admin', []);
+  assert.equal(created.reasonForLeaving, 'Turn Off');
+  assert.equal(created.reconnectMonth, 'Feb');
+  assert.equal(created.reconnectCallDate, '18 February 2026');
+  assert.equal(created.reconnectCallCompleted, false);
+
+  const existingJan = {
+    ...SAMPLE_PRODUCTS[0],
+    id: 'pc-jan-turnoff',
+    month: 'Jan' as const,
+    userId: 'turnoff_user_01',
+  };
+  const merged = mergeTaskIntoProductRecord(existingJan, turnOffTask, staff, 'Admin');
+  assert.equal(merged.month, 'Jan');
+  assert.equal(merged.reasonForLeaving, 'Turn Off');
+  assert.equal(merged.reconnectMonth, 'Feb');
+  assert.equal(merged.reconnectCallDate, '18 February 2026');
+  assert.equal(merged.reconnectCallCompleted, false);
+});
+
+test('computeAllCallRemindersForUser scopes reminders strictly by caller for agents and shows all for Super Admin', async () => {
+  const agentA = DEFAULT_USERS[1]; // Nusrat Jahan
+  const agentB = DEFAULT_USERS[2]; // Tanvir Ahmed
+  const superAdmin = DEFAULT_USERS[0];
+
+  const refDate = new Date('2026-12-20T10:00:00Z');
+  const phoneCalls = [
+    {
+      ...SAMPLE_PHONE_CALLS[0],
+      id: 'call-rem-1',
+      username: 'user_fu_a',
+      name: 'Customer FollowUp A',
+      reason: 'Follow Up Call',
+      followUpDate: '19 December 2026',
+      followUpResolved: false,
+      callBy: agentA.name,
+      callByUserId: agentA.id,
+      firstCallRemarks: 'Call back tomorrow',
+    },
+    {
+      ...SAMPLE_PHONE_CALLS[0],
+      id: 'call-rem-2',
+      username: 'user_nr_b',
+      name: 'Customer NoResp B',
+      reason: 'No Response',
+      needsRecall: true,
+      callBy: agentB.name,
+      callByUserId: agentB.id,
+      lastCalledAt: '18 December 2026',
+      firstCallRemarks: 'No answer',
+    },
+  ];
+  const products = [
+    {
+      ...SAMPLE_PRODUCTS[0],
+      id: 'prod-rem-to-a',
+      month: 'Nov' as const,
+      userId: 'user_to_a',
+      userName: 'Customer TurnOff A',
+      reasonForLeaving: 'Turn Off',
+      reconnectMonth: 'Dec' as const,
+      reconnectCallDate: '25 December 2026',
+      reconnectCallCompleted: false,
+      inputBy: agentA.name,
+      openBy: agentA.name,
+      assignedUserId: agentA.id,
+      assignedUserName: agentA.name,
+      onu: 'Collected',
+      fiber: 'Collected',
+      tj: 'Collected',
+      adapter: 'Collected',
+    },
+    {
+      ...SAMPLE_PRODUCTS[0],
+      id: 'prod-rem-pp-a',
+      month: 'Oct' as const,
+      userId: 'user_pp_a',
+      userName: 'Customer Pending A',
+      onu: 'Pending',
+      fiber: 'Collected',
+      tj: 'Collected',
+      adapter: 'Collected',
+      pendingCallBy: agentA.name,
+      pendingFollowUpDate: '20 December 2026',
+      pendingCallRemarks: 'Pickup ONU next visit',
+    },
+  ];
+
+  // Agent A sees FollowUp A, TurnOff A, and PendingProduct A (3 reminders), NOT Agent B's No Response
+  const remindersA = computeAllCallRemindersForUser(phoneCalls, products, agentA, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES, refDate);
+  assert.equal(remindersA.length, 3);
+  assert.equal(remindersA.some((r) => r.type === 'follow_up' && r.username === 'user_fu_a' && r.isDue), true);
+  assert.equal(remindersA.some((r) => r.type === 'turn_off' && r.username === 'user_to_a' && r.isDue), true);
+  assert.equal(remindersA.some((r) => r.type === 'pending_product' && r.username === 'user_pp_a' && r.isDue), true);
+  assert.equal(remindersA.some((r) => r.username === 'user_nr_b'), false);
+
+  // Agent B sees only their own No Response reminder
+  const remindersB = computeAllCallRemindersForUser(phoneCalls, products, agentB, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES, refDate);
+  assert.equal(remindersB.length, 1);
+  assert.equal(remindersB[0].type, 'no_response');
+  assert.equal(remindersB[0].username, 'user_nr_b');
+
+  // Super Admin sees all 4 reminders across callers
+  const remindersAdmin = computeAllCallRemindersForUser(phoneCalls, products, superAdmin, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES, refDate);
+  assert.equal(remindersAdmin.length, 4);
+
+  // Active due alerts include pendingProductReminders
+  const alertsA = computeActiveAlertsForUser(phoneCalls, products, agentA, DEFAULT_ROLES, DEFAULT_OFFICE_SEQUENCES, refDate);
+  assert.equal(alertsA.pendingProductReminders.length, 1);
+
+  // Generic Notifications sheet tab & handlers are removed from Google Apps Script code
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+  assert.equal(GOOGLE_APPS_SCRIPT_CODE.includes("'Notifications'"), false);
+  assert.equal(GOOGLE_APPS_SCRIPT_CODE.includes('ensureNotificationSheet'), false);
+  assert.equal(GOOGLE_APPS_SCRIPT_CODE.includes('logNotification'), false);
+});
+
 

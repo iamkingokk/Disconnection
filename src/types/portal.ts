@@ -120,6 +120,11 @@ export interface ProductCollectionRecord {
   reconnectMonth?: MonthKey;
   reconnectCallDate?: string;
   reconnectCallCompleted?: boolean;
+  // Pending Product follow-up call tracking
+  pendingCallBy?: string;
+  pendingCallRemarks?: string;
+  pendingLastCalledAt?: string;
+  pendingFollowUpDate?: string;
 }
 
 export interface PhoneCallRecord {
@@ -220,6 +225,8 @@ export interface TaskItem {
   assignedBy?: string;
   productCollectionId?: string;
   reasonForLeaving?: string;
+  reconnectMonth?: MonthKey;
+  reconnectCallDate?: string;
 }
 
 export interface DuplicateResolutionPatch {
@@ -248,6 +255,7 @@ export type PermissionKey =
   | 'edit_product'
   | 'delete_product'
   | 'update_open_by'
+  | 'manage_pending_products'
   | 'log_phone_call'
   | 'add_phone_customer'
   | 'manage_tasks'
@@ -267,6 +275,7 @@ export const ALL_PERMISSIONS: { key: PermissionKey; label: string; group: string
   { key: 'edit_product', label: 'Edit Product Collection Post-Plan Fields', group: 'Product Collection' },
   { key: 'delete_product', label: 'Delete Product Collection Entry', group: 'Product Collection' },
   { key: 'update_open_by', label: 'Update Open By & Equipment Status', group: 'Product Collection' },
+  { key: 'manage_pending_products', label: 'Pending Product Access (Call & Update Status)', group: 'Product Collection' },
   { key: 'manage_month_locks', label: 'Manage 1–31 Month Locks & Controllers', group: 'Product Collection' },
   { key: 'view_call_report', label: 'View Monthly Call Reports', group: 'Reports' },
   { key: 'export_excel', label: 'Export Excel Workbooks', group: 'Reports' },
@@ -358,6 +367,8 @@ export type NavTab =
   | 'phone_call'
   | 'task_list'
   | 'product_collection'
+  | 'pending_product'
+  | 'call_reminders'
   | 'call_report'
   | 'google_sheet_api'
   | 'settings';

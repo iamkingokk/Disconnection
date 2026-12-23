@@ -1177,10 +1177,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div>
                 <h2 className="font-display text-base font-bold text-slate-900 flex items-center gap-2">
                   <BellRing className="w-4 h-4 text-[#0071e3]" />
-                  Web Push &amp; Inside-Software Live Notifications
+                  Web-Based Push Notifications (Call Reminders)
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Instantly alert team members inside the portal and via browser push when calls are logged (agent, user, reason, call date), tasks are created, or collection rows are updated.
+                  Send browser push alerts when scheduled Follow-Up Calls, No Response recalls, Turn Off reconnection dates, or Pending Product callback reminders become due.
                 </p>
               </div>
               <span
@@ -1221,7 +1221,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onChange={(e) => onToggleWebPush(e.target.checked)}
                     className="h-4 w-4 rounded accent-[#0071e3] cursor-pointer"
                   />
-                  Browser Web Push Active
+                  Reminder Web Push Active
                 </label>
               )}
 
@@ -1230,7 +1230,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onClick={onTestWebPush}
                 className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/80 hover:bg-white border border-blue-200/80 rounded-xl cursor-pointer"
               >
-                Send Test Notification
+                Send Test Reminder Push
               </button>
             </div>
           </section>

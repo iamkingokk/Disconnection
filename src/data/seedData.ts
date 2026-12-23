@@ -75,6 +75,7 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'add_product',
       'edit_product',
       'update_open_by',
+      'manage_pending_products',
       'log_phone_call',
       'add_phone_customer',
       'manage_tasks',
@@ -160,7 +161,7 @@ export const DEFAULT_CONNECTIONS: AppsScriptConnection[] = [
     target: 'unified',
     webAppUrl: '',
     sheetIdOrNote:
-      'Single Google Sheet containing Phone Call, Task List, Jan–Dec (Product Collection), Call_Logs & Notifications tabs',
+      'Single Google Sheet containing Phone Call, Task List, Jan–Dec (Product Collection) & Call_Logs tabs',
     autoSync: true,
     status: 'unconfigured',
     lastMessage:

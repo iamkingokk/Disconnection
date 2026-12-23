@@ -1,7 +1,6 @@
 import {
   AppsScriptConnection,
   CallLogEntry,
-  NotificationItem,
   PhoneCallRecord,
   ProductCollectionRecord,
   TaskItem,
@@ -23,6 +22,12 @@ function normalizeProductDates(
     reconnectCallDate: r.reconnectCallDate
       ? formatPortalDate(r.reconnectCallDate)
       : r.reconnectCallDate,
+    pendingFollowUpDate: r.pendingFollowUpDate
+      ? formatPortalDate(r.pendingFollowUpDate)
+      : r.pendingFollowUpDate,
+    pendingLastCalledAt: r.pendingLastCalledAt
+      ? formatPortalDate(r.pendingLastCalledAt)
+      : r.pendingLastCalledAt,
   };
 }
 
@@ -47,6 +52,9 @@ function normalizeTaskDates(t: TaskItem): TaskItem {
     mobile: formatBangladeshMobile(t.mobile),
     calledAt: formatPortalDate(t.calledAt),
     assignedAt: t.assignedAt ? formatPortalDate(t.assignedAt) : '',
+    reconnectCallDate: t.reconnectCallDate
+      ? formatPortalDate(t.reconnectCallDate)
+      : t.reconnectCallDate,
   };
 }
 
@@ -311,18 +319,6 @@ export async function pullAllRecordsFromSheet(
   });
 }
 
-export async function pushNotificationToSheet(
-  connection: AppsScriptConnection,
-  notification: NotificationItem
-): Promise<GasApiResponse> {
-  return callAppsScriptProxy(connection.webAppUrl, 'logNotification', {
-    notification: {
-      ...notification,
-      timestamp: formatPortalDate(notification.timestamp),
-    },
-  });
-}
-
 export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * ============================================================================
  * FiberFlow Portal — Google Apps Script API Backend (Code.gs / .js)
@@ -332,7 +328,6 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * - "Task List"    -> Single page/tab for caller-scoped pending tasks
  * - "Jan".."Dec"   -> 12 separate monthly tabs for Product Collection
  * - "Call_Logs"    -> Monthly agent call history
- * - "Notifications"-> Live portal activity audit
  *
  * Deployment Steps:
  * 1. Open your Google Sheet -> Extensions -> Apps Script
@@ -513,21 +508,6 @@ function ensureCallLogsSheet(ss) {
   return sheet;
 }
 
-function ensureNotificationSheet(ss) {
-  let sheet = ss.getSheetByName('Notifications');
-  if (!sheet) {
-    sheet = ss.insertSheet('Notifications');
-  }
-  if (sheet.getLastRow() === 0) {
-    sheet.appendRow(['Timestamp','Category','Actor','Title','Detail']);
-    sheet.getRange(1, 1, 1, 5)
-      .setFontWeight('bold')
-      .setBackground('#e0f2fe');
-    sheet.setFrozenRows(1);
-  }
-  return sheet;
-}
-
 function doGet() {
   return jsonResponse({
     ok: true,
@@ -565,10 +545,6 @@ function doPost(e) {
       if (target === 'task_list' || target === 'unified') {
         ensureTaskListSheet(ss);
         created.push('Task List (single sheet)');
-      }
-      if (target === 'unified') {
-        ensureNotificationSheet(ss);
-        created.push('Notifications');
       }
       return jsonResponse({
         ok: true,
@@ -713,14 +689,6 @@ function doPost(e) {
       ]]);
       formatDateColumnsInSheet_(sheet, writtenRow, 1, [2]);
       return jsonResponse({ ok: true, message: 'Logged monthly call entry.' });
-    }
-
-    if (action === 'logNotification') {
-      const sheet = ensureNotificationSheet(ss);
-      const n = body.notification;
-      sheet.appendRow([formatPortalDateForSheet_(n.timestamp, ss), n.category, n.actorName, n.title, n.detail]);
-      formatDateColumnsInSheet_(sheet, sheet.getLastRow(), 1, [1]);
-      return jsonResponse({ ok: true, message: 'Notification logged.' });
     }
 
     if (action === 'upsertProductsBatch') {

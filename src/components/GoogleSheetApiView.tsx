@@ -66,7 +66,6 @@ const AUTO_CREATED_SHEETS = [
   { name: 'Task List', desc: 'Single tab · Stage 2 caller tasks' },
   { name: 'Jan – Dec (12 Tabs)', desc: 'Monthly Product Collection tabs' },
   { name: 'Call_Logs', desc: 'Monthly agent call history' },
-  { name: 'Notifications', desc: 'Live portal activity audit' },
 ];
 
 export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
@@ -91,7 +90,7 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
     target: 'unified',
     webAppUrl: '',
     sheetIdOrNote:
-      'Single Google Sheet containing Phone Call, Task List, Jan–Dec (Product Collection), Call_Logs & Notifications tabs',
+      'Single Google Sheet containing Phone Call, Task List, Jan–Dec (Product Collection) & Call_Logs tabs',
     autoSync: true,
     status: 'unconfigured',
     lastMessage:
@@ -251,7 +250,7 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
             <p className="text-xs text-slate-500 mt-1">
               Single Workbook Tabs:{' '}
               <span className="font-medium text-slate-700">
-                Phone Call + Task List + Jan–Dec (Product Collection) + Call_Logs + Notifications
+                Phone Call + Task List + Jan–Dec (Product Collection) + Call_Logs
               </span>
               <span className="mx-2 text-slate-300" aria-hidden="true">
                 ·
