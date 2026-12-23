@@ -1,15 +1,15 @@
-import React, { useState } from 'react';
-import { Check, KeyRound, UserCheck, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Check, Eye, EyeOff, KeyRound, X } from 'lucide-react';
 import { UserAccount } from '../types/portal';
 import { hashStaffPassword } from '../services/authApi';
+import { FIXED_ADMIN_ACCOUNT, isFixedAdminUser } from '../data/seedData';
 
 interface ProfileCredentialsModalProps {
   isOpen: boolean;
   onClose: () => void;
   activeUser: UserAccount;
   users: UserAccount[];
-  onUpdateUsers: (next: UserAccount[]) => void;
-  notifyToast: (title: string, detail: string) => void;
+  onSaveUser: (updatedUser: UserAccount) => void | Promise<void>;
 }
 
 export const ProfileCredentialsModal: React.FC<ProfileCredentialsModalProps> = ({
@@ -17,28 +17,52 @@ export const ProfileCredentialsModal: React.FC<ProfileCredentialsModalProps> = (
   onClose,
   activeUser,
   users,
-  onUpdateUsers,
-  notifyToast,
+  onSaveUser,
 }) => {
   const [name, setName] = useState(activeUser.name);
   const [email, setEmail] = useState(activeUser.email);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    if (isOpen) {
+      setName(activeUser.name);
+      setEmail(activeUser.email);
+      setNewPassword('');
+      setConfirmPassword('');
+      setShowPassword(false);
+      setError('');
+    }
+  }, [isOpen, activeUser.id, activeUser.name, activeUser.email]);
+
   if (!isOpen) return null;
+
+  const isFixedAdmin = isFixedAdminUser(activeUser);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
 
-    if (!name.trim()) {
+    const cleanName = isFixedAdmin ? FIXED_ADMIN_ACCOUNT.name : name.trim();
+    const cleanEmail = isFixedAdmin ? FIXED_ADMIN_ACCOUNT.email : email.trim();
+    if (!cleanName) {
       setError('Name cannot be empty.');
       return;
     }
-    if (!email.trim()) {
+    if (!cleanEmail) {
       setError('Username / Email cannot be empty.');
+      return;
+    }
+    const duplicate = users.find(
+      (u) =>
+        u.id !== activeUser.id &&
+        u.email.trim().toLowerCase() === cleanEmail.toLowerCase()
+    );
+    if (duplicate) {
+      setError('This username / email is already used by another account.');
       return;
     }
 
@@ -48,8 +72,8 @@ export const ProfileCredentialsModal: React.FC<ProfileCredentialsModalProps> = (
         setError('New password and confirmation do not match.');
         return;
       }
-      if (newPassword.trim().length < 4) {
-        setError('Password must be at least 4 characters.');
+      if (newPassword.trim().length < 6) {
+        setError('Password must be at least 6 characters long.');
         return;
       }
       setBusy(true);
@@ -63,22 +87,22 @@ export const ProfileCredentialsModal: React.FC<ProfileCredentialsModalProps> = (
       }
     }
 
-    const updatedUsers = users.map((u) =>
-      u.id === activeUser.id
+    const updatedUser: UserAccount = {
+      ...activeUser,
+      ...(isFixedAdmin
         ? {
-            ...u,
-            name: name.trim(),
-            email: email.trim(),
-            passwordHash: nextPasswordHash,
+            id: FIXED_ADMIN_ACCOUNT.id,
+            roleId: FIXED_ADMIN_ACCOUNT.roleId,
+            department: FIXED_ADMIN_ACCOUNT.department,
+            active: true,
           }
-        : u
-    );
+        : {}),
+      name: cleanName,
+      email: cleanEmail,
+      ...(nextPasswordHash ? { passwordHash: nextPasswordHash } : {}),
+    };
 
-    onUpdateUsers(updatedUsers);
-    notifyToast(
-      'Credentials Updated Successfully',
-      `Username & password updated for ${name.trim()}`
-    );
+    await onSaveUser(updatedUser);
     onClose();
   };
 
@@ -97,7 +121,7 @@ export const ProfileCredentialsModal: React.FC<ProfileCredentialsModalProps> = (
               Change Username &amp; Password
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Update your personal login credentials securely
+              Update your login username/email and password (syncs to Google Sheet)
             </p>
           </div>
           <button
@@ -120,6 +144,12 @@ export const ProfileCredentialsModal: React.FC<ProfileCredentialsModalProps> = (
             </div>
           )}
 
+          {isFixedAdmin && (
+            <div className="px-3.5 py-2 rounded-xl bg-blue-50 border border-blue-200/80 text-[11px] font-medium text-[#0071e3]">
+              Fixed Admin account: Name, Email, Role (Super Admin), and Department (IT) are locked. You can update your password below.
+            </div>
+          )}
+
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
               Full Name *
@@ -127,9 +157,10 @@ export const ProfileCredentialsModal: React.FC<ProfileCredentialsModalProps> = (
             <input
               type="text"
               required
+              disabled={isFixedAdmin}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="glass-input w-full px-3 py-2 text-xs rounded-xl"
+              className="glass-input w-full px-3 py-2 text-xs rounded-xl disabled:opacity-70 disabled:bg-slate-100/80 disabled:cursor-not-allowed"
             />
           </div>
 
@@ -140,9 +171,11 @@ export const ProfileCredentialsModal: React.FC<ProfileCredentialsModalProps> = (
             <input
               type="text"
               required
+              disabled={isFixedAdmin}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
+              placeholder="e.g. rahim@speednet.net or rahim_kln"
+              className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono disabled:opacity-70 disabled:bg-slate-100/80 disabled:cursor-not-allowed"
             />
           </div>
 
@@ -151,20 +184,34 @@ export const ProfileCredentialsModal: React.FC<ProfileCredentialsModalProps> = (
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 New Password
               </label>
-              <input
-                type="password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Leave blank to keep"
-                className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
-              />
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Min 6 chars"
+                  className="glass-input w-full pl-3 pr-9 py-2 text-xs rounded-xl font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  {showPassword ? (
+                    <EyeOff className="w-3.5 h-3.5" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 Confirm Password
               </label>
               <input
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 placeholder="Confirm password"

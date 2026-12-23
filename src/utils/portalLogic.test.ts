@@ -1436,6 +1436,68 @@ test('Task List manual Add Customer schedules Product Recovery Date reminders, c
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Manual Task'"));
 });
 
+test('Code.gs supports fresh-deploy Users/Roles seeding, upsertUser, setupAllTabs, and sheet-added user rows', async () => {
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function setupAllTabs()'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function upsertSingleUserRow_('));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("action === 'upsertUser'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('formatTextColumnsInSheet_(sheet, 2, matrix.length, [3, 9])'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('rolesSheet.getLastRow() <= 1'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('usersSheet.getLastRow() <= 1'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('settingsSheet.getLastRow() <= 1'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("id: uid || ('usr-sheet-' + i)"));
+  assert.ok(!GOOGLE_APPS_SCRIPT_CODE.includes("'Notifications'"));
+});
+
+test('Fixed Admin account (Abu Bakkar / abu@speednet / IT / Super Admin) is enforced in seedData and Code.gs', async () => {
+  const { FIXED_ADMIN_ACCOUNT, ensureFixedAdminUser } = await import('../data/seedData');
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+
+  assert.equal(DEFAULT_USERS[0].id, 'usr-1');
+  assert.equal(DEFAULT_USERS[0].name, 'Abu Bakkar');
+  assert.equal(DEFAULT_USERS[0].email, 'abu@speednet');
+  assert.equal(DEFAULT_USERS[0].department, 'IT');
+  assert.equal(DEFAULT_USERS[0].roleId, 'role-super-admin');
+  assert.equal(DEFAULT_USERS[0].active, true);
+
+  // Restores admin when missing
+  const restored = ensureFixedAdminUser([DEFAULT_USERS[1]]);
+  assert.equal(restored[0].email, FIXED_ADMIN_ACCOUNT.email);
+  assert.equal(restored[0].name, 'Abu Bakkar');
+  assert.equal(restored[0].department, 'IT');
+  assert.equal(restored[0].roleId, 'role-super-admin');
+  assert.equal(restored[0].active, true);
+
+  // Locks tampered fields while preserving passwordHash
+  const repaired = ensureFixedAdminUser([
+    {
+      id: 'usr-1',
+      name: 'Other Name',
+      email: 'other@example.com',
+      department: 'Sales',
+      roleId: 'role-call-agent',
+      active: false,
+      passwordHash: 'scrypt:kept-hash',
+    },
+  ]);
+  assert.equal(repaired.length, 1);
+  assert.equal(repaired[0].name, 'Abu Bakkar');
+  assert.equal(repaired[0].email, 'abu@speednet');
+  assert.equal(repaired[0].department, 'IT');
+  assert.equal(repaired[0].roleId, 'role-super-admin');
+  assert.equal(repaired[0].active, true);
+  assert.equal(repaired[0].passwordHash, 'scrypt:kept-hash');
+
+  // Code.gs ensures fixed admin row on setup, initSheets, sync, upsert, and fetchAll
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('const FIXED_ADMIN_USER'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("name: 'Abu Bakkar'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("email: 'abu@speednet'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("department: 'IT'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function ensureFixedAdminRow_(ss)'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('ensureFixedAdminRow_(ss);'));
+});
+
 
 
 

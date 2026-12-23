@@ -157,11 +157,15 @@ export async function testAppsScriptConnection(
 
 export async function initializeMonthlySheets(
   connection: AppsScriptConnection,
-  categories?: SystemCategories
+  categories?: SystemCategories,
+  users?: UserAccount[],
+  roles?: RoleDefinition[]
 ): Promise<GasApiResponse> {
   return callAppsScriptProxy(connection.webAppUrl, 'initSheets', {
     target: connection.target,
     ...(categories ? { categories } : {}),
+    ...(users && users.length > 0 ? { users } : {}),
+    ...(roles && roles.length > 0 ? { roles } : {}),
   });
 }
 
@@ -218,6 +222,17 @@ export async function syncUsersAndRolesToSheet(
 ): Promise<GasApiResponse> {
   return callAppsScriptProxy(connection.webAppUrl, 'syncUsersRoles', {
     users,
+    roles,
+  });
+}
+
+export async function syncUserRecordToSheet(
+  connection: AppsScriptConnection,
+  user: UserAccount,
+  roles: RoleDefinition[] = []
+): Promise<GasApiResponse> {
+  return callAppsScriptProxy(connection.webAppUrl, 'upsertUser', {
+    user,
     roles,
   });
 }
@@ -800,17 +815,92 @@ function syncSettingsSheet_(ss, categories) {
   sheet.getRange(2, 1, rows.length, SETTINGS_HEADERS.length).setValues(rows);
 }
 
+const FIXED_ADMIN_USER = {
+  id: 'usr-1',
+  name: 'Abu Bakkar',
+  email: 'abu@speednet',
+  department: 'IT',
+  roleId: 'role-super-admin',
+  roleName: 'Super Admin',
+  active: true
+};
+
+function ensureFixedAdminRow_(ss) {
+  const sheet = ensureUsersSheet(ss);
+  const data = sheet.getDataRange().getValues();
+  let foundRow = -1;
+  let preservedHash = '';
+  for (let i = 1; i < data.length; i++) {
+    const rowId = String(data[i][0] || '').trim();
+    const rowEmail = String(data[i][2] || '').trim().toLowerCase();
+    const rowHash = String(data[i][8] || '').trim();
+    if (rowId === FIXED_ADMIN_USER.id || rowEmail === FIXED_ADMIN_USER.email) {
+      if (foundRow === -1) foundRow = i + 1;
+      if (!preservedHash && rowHash) preservedHash = rowHash;
+    }
+  }
+  const fixedRowValues = [
+    FIXED_ADMIN_USER.id,
+    FIXED_ADMIN_USER.name,
+    FIXED_ADMIN_USER.email,
+    FIXED_ADMIN_USER.department,
+    FIXED_ADMIN_USER.roleId,
+    FIXED_ADMIN_USER.roleName,
+    'Active',
+    '',
+    preservedHash
+  ];
+  const writeRow = foundRow > 0 ? foundRow : Math.max(sheet.getLastRow() + 1, 2);
+  formatTextColumnsInSheet_(sheet, writeRow, 1, [3, 9]);
+  sheet.getRange(writeRow, 1, 1, USER_HEADERS.length).setValues([fixedRowValues]);
+  return writeRow;
+}
+
 function syncUsersSheet_(ss, users, roles) {
   const sheet = ensureUsersSheet(ss);
+  const prevData = sheet.getDataRange().getValues();
+  let existingAdminHash = '';
+  for (let i = 1; i < prevData.length; i++) {
+    const rId = String(prevData[i][0] || '').trim();
+    const rEmail = String(prevData[i][2] || '').trim().toLowerCase();
+    if ((rId === FIXED_ADMIN_USER.id || rEmail === FIXED_ADMIN_USER.email) && String(prevData[i][8] || '').trim()) {
+      existingAdminHash = String(prevData[i][8] || '').trim();
+      break;
+    }
+  }
   if (sheet.getLastRow() > 1) {
     sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.max(sheet.getLastColumn(), USER_HEADERS.length)).clearContent();
   }
-  if (!users || !users.length) return;
+  if (!users || !users.length) {
+    ensureFixedAdminRow_(ss);
+    if (existingAdminHash) {
+      const adminRow = ensureFixedAdminRow_(ss);
+      formatTextColumnsInSheet_(sheet, adminRow, 1, [9]);
+      sheet.getRange(adminRow, 9).setValue(existingAdminHash);
+    }
+    return;
+  }
   const roleMap = {};
   (roles || []).forEach(function(r) {
     if (r && r.id) roleMap[r.id] = r.name || '';
   });
   const matrix = users.map(function(u) {
+    const uId = String(u.id || '').trim();
+    const uEmail = String(u.email || '').trim().toLowerCase();
+    const isFixedAdmin = uId === FIXED_ADMIN_USER.id || uEmail === FIXED_ADMIN_USER.email;
+    if (isFixedAdmin) {
+      return [
+        FIXED_ADMIN_USER.id,
+        FIXED_ADMIN_USER.name,
+        FIXED_ADMIN_USER.email,
+        FIXED_ADMIN_USER.department,
+        FIXED_ADMIN_USER.roleId,
+        FIXED_ADMIN_USER.roleName,
+        'Active',
+        '',
+        u.passwordHash || existingAdminHash || ''
+      ];
+    }
     let customStr = '';
     if (Array.isArray(u.customPermissions)) {
       customStr = u.customPermissions.length ? u.customPermissions.join(', ') : '__NONE__';
@@ -827,7 +917,87 @@ function syncUsersSheet_(ss, users, roles) {
       u.passwordHash || ''
     ];
   });
+  formatTextColumnsInSheet_(sheet, 2, matrix.length, [3, 9]);
   sheet.getRange(2, 1, matrix.length, USER_HEADERS.length).setValues(matrix);
+  const adminRow = ensureFixedAdminRow_(ss);
+  const existingAfter = String(sheet.getRange(adminRow, 9).getValue() || '').trim();
+  if (!existingAfter && existingAdminHash) {
+    formatTextColumnsInSheet_(sheet, adminRow, 1, [9]);
+    sheet.getRange(adminRow, 9).setValue(existingAdminHash);
+  }
+}
+
+function upsertSingleUserRow_(ss, u, roles) {
+  const sheet = ensureUsersSheet(ss);
+  const roleMap = {};
+  (roles || []).forEach(function(r) {
+    if (r && r.id) roleMap[r.id] = r.name || '';
+  });
+  let customStr = '';
+  if (Array.isArray(u.customPermissions)) {
+    customStr = u.customPermissions.length ? u.customPermissions.join(', ') : '__NONE__';
+  }
+  const targetId = String(u.id || '').trim();
+  const targetEmail = String(u.email || '').trim().toLowerCase();
+  const isFixedAdmin = targetId === FIXED_ADMIN_USER.id || targetEmail === FIXED_ADMIN_USER.email;
+  const data = sheet.getDataRange().getValues();
+  let foundRow = -1;
+  for (let i = 1; i < data.length; i++) {
+    const rowId = String(data[i][0] || '').trim();
+    const rowEmail = String(data[i][2] || '').trim().toLowerCase();
+    if (isFixedAdmin && (rowId === FIXED_ADMIN_USER.id || rowEmail === FIXED_ADMIN_USER.email)) {
+      foundRow = i + 1;
+      break;
+    }
+    if (targetId && rowId === targetId) {
+      foundRow = i + 1;
+      break;
+    }
+    if (!targetId && targetEmail && rowEmail === targetEmail) {
+      foundRow = i + 1;
+      break;
+    }
+  }
+  const existingRow = foundRow > 0 ? data[foundRow - 1] : null;
+  const rowValues = isFixedAdmin
+    ? [
+        FIXED_ADMIN_USER.id,
+        FIXED_ADMIN_USER.name,
+        FIXED_ADMIN_USER.email,
+        FIXED_ADMIN_USER.department,
+        FIXED_ADMIN_USER.roleId,
+        FIXED_ADMIN_USER.roleName,
+        'Active',
+        '',
+        u.passwordHash !== undefined ? (u.passwordHash || '') : (existingRow ? String(existingRow[8] || '') : '')
+      ]
+    : [
+        targetId || ('usr-sheet-' + (sheet.getLastRow())),
+        u.name || '',
+        u.email || '',
+        u.department || (existingRow ? String(existingRow[3] || '') : 'Operations'),
+        u.roleId || (existingRow ? String(existingRow[4] || '') : ''),
+        roleMap[u.roleId || (existingRow ? String(existingRow[4] || '') : '')] || (existingRow ? String(existingRow[5] || '') : ''),
+        u.active === false ? 'Disabled' : 'Active',
+        Array.isArray(u.customPermissions) ? customStr : (existingRow ? String(existingRow[7] || '') : ''),
+        u.passwordHash !== undefined ? (u.passwordHash || '') : (existingRow ? String(existingRow[8] || '') : '')
+      ];
+  const writeRow = foundRow > 0 ? foundRow : sheet.getLastRow() + 1;
+  formatTextColumnsInSheet_(sheet, writeRow, 1, [3, 9]);
+  sheet.getRange(writeRow, 1, 1, USER_HEADERS.length).setValues([rowValues]);
+}
+
+function setupAllTabs() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ensureMonthlySheets(ss);
+  ensurePhoneCallSheet(ss);
+  ensureCallLogsSheet(ss);
+  ensureTaskListSheet(ss);
+  ensureRolesSheet(ss);
+  ensureUsersSheet(ss);
+  ensureFixedAdminRow_(ss);
+  ensureSettingsSheet(ss);
+  return 'All tabs created/verified in "' + ss.getName() + '". Fixed Admin (Abu Bakkar / abu@speednet) ensured.';
 }
 
 function doGet() {
@@ -869,8 +1039,16 @@ function doPost(e) {
         created.push('Task List (single sheet)');
       }
       if (target === 'unified') {
-        ensureUsersSheet(ss);
-        ensureRolesSheet(ss);
+        const usersSheet = ensureUsersSheet(ss);
+        const rolesSheet = ensureRolesSheet(ss);
+        if (rolesSheet.getLastRow() <= 1 && Array.isArray(body.roles) && body.roles.length > 0) {
+          syncRolesSheet_(ss, body.roles);
+        }
+        if (usersSheet.getLastRow() <= 1 && Array.isArray(body.users) && body.users.length > 0) {
+          syncUsersSheet_(ss, body.users, Array.isArray(body.roles) ? body.roles : []);
+        } else {
+          ensureFixedAdminRow_(ss);
+        }
         const settingsSheet = ensureSettingsSheet(ss);
         if (settingsSheet.getLastRow() <= 1 && body.categories) {
           syncSettingsSheet_(ss, body.categories);
@@ -999,6 +1177,19 @@ function doPost(e) {
       return jsonResponse({
         ok: true,
         message: 'Synced ' + usersList.length + ' user(s) & ' + rolesList.length + ' role(s) to Google Sheet.'
+      });
+    }
+
+    if (action === 'upsertUser') {
+      const u = body.user || {};
+      const rolesList = Array.isArray(body.roles) ? body.roles : [];
+      if (!String(u.email || '').trim() && !String(u.name || '').trim()) {
+        return jsonResponse({ ok: false, error: 'User Name or Email/Username is required.' });
+      }
+      upsertSingleUserRow_(ss, u, rolesList);
+      return jsonResponse({
+        ok: true,
+        message: 'Updated user credentials for ' + (u.name || u.email) + ' in Users sheet.'
       });
     }
 
@@ -1424,20 +1615,22 @@ function doPost(e) {
           });
         }
 
+        ensureFixedAdminRow_(ss);
         const userSheet = ensureUsersSheet(ss);
         const userRows = userSheet.getDataRange().getValues();
         for (let i = 1; i < userRows.length; i++) {
           const u = userRows[i];
           const uid = String(u[0] || '').trim();
           const uname = String(u[1] || '').trim();
-          if (!uid || !uname) continue;
+          const uemail = String(u[2] || '').trim();
+          if (!uname && !uemail) continue;
           const rawCustom = String(u[7] || '').trim();
           const obj = {
-            id: uid,
-            name: uname,
-            email: String(u[2] || '').trim(),
+            id: uid || ('usr-sheet-' + i),
+            name: uname || uemail,
+            email: uemail,
             department: String(u[3] || '').trim() || 'Operations',
-            roleId: String(u[4] || '').trim(),
+            roleId: String(u[4] || '').trim() || 'role-call-agent',
             active: String(u[6] || '').trim().toLowerCase() !== 'disabled'
           };
           if (rawCustom === '__NONE__') {

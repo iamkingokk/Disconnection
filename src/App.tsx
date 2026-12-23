@@ -27,10 +27,13 @@ import {
   DEFAULT_OFFICE_SEQUENCES,
   DEFAULT_ROLES,
   DEFAULT_USERS,
+  FIXED_ADMIN_ACCOUNT,
   SEED_CALL_LOGS,
   SEED_PHONE_CALLS,
   SEED_PRODUCTS,
   SEED_TASKS,
+  ensureFixedAdminUser,
+  isFixedAdminUser,
 } from './data/seedData';
 import {
   ParsedProductCollectionUpload,
@@ -84,6 +87,7 @@ import {
   syncPhoneCallRecordToSheet,
   syncProductRecordToSheet,
   syncTaskRecordToSheet,
+  syncUserRecordToSheet,
   syncUsersAndRolesToSheet,
   testAppsScriptConnection,
   upsertPhoneCallsBatch,
@@ -300,7 +304,7 @@ function loadInitialState(): PersistedState {
         return Array.from(set);
       };
 
-      const loadedUsers =
+      const loadedUsers = ensureFixedAdminUser(
         Array.isArray(parsed.users) && parsed.users.length > 0
           ? parsed.users.map((u) => {
               const { assignedOfficeId: _removed, ...rest } = u;
@@ -312,7 +316,8 @@ function loadInitialState(): PersistedState {
                   : {}),
               };
             })
-          : DEFAULT_USERS;
+          : DEFAULT_USERS
+      );
 
       const loadedRoles =
         Array.isArray(parsed.roles) && parsed.roles.length > 0
@@ -592,7 +597,7 @@ export default function App() {
               )
             : prev.roles;
 
-        const nextUsers =
+        const nextUsers = ensureFixedAdminUser(
           remote.users && remote.users.length > 0
             ? remote.users.map((u) => {
                 const localMatch = prev.users.find((lu) => lu.id === u.id);
@@ -608,7 +613,8 @@ export default function App() {
                     : {}),
                 };
               })
-            : prev.users;
+            : prev.users
+        );
 
         const nextCats = remote.categories
           ? {
@@ -2508,9 +2514,74 @@ export default function App() {
     [state.products, state.connections]
   );
 
+  const handleSaveSelfCredentials = useCallback(
+    async (updatedUser: UserAccount) => {
+      const normalizedUser: UserAccount = isFixedAdminUser(updatedUser)
+        ? {
+            ...updatedUser,
+            id: FIXED_ADMIN_ACCOUNT.id,
+            name: FIXED_ADMIN_ACCOUNT.name,
+            email: FIXED_ADMIN_ACCOUNT.email,
+            department: FIXED_ADMIN_ACCOUNT.department,
+            roleId: FIXED_ADMIN_ACCOUNT.roleId,
+            active: true,
+          }
+        : updatedUser;
+      const nextUsers = ensureFixedAdminUser(
+        state.users.map((u) =>
+          u.id === normalizedUser.id ? normalizedUser : u
+        )
+      );
+      setState((prev) => ({
+        ...prev,
+        users: ensureFixedAdminUser(
+          prev.users.map((u) =>
+            u.id === normalizedUser.id ? normalizedUser : u
+          )
+        ),
+      }));
+
+      const unifiedConns = state.connections.filter(
+        (c) =>
+          c.autoSync &&
+          c.target === 'unified' &&
+          isValidAppsScriptUrl(c.webAppUrl)
+      );
+
+      let syncedOk = unifiedConns.length === 0;
+      for (const conn of unifiedConns) {
+        let res = await syncUserRecordToSheet(conn, normalizedUser, state.roles);
+        if (!res.ok && /unknown action/i.test(res.error || '')) {
+          res = await syncUsersAndRolesToSheet(conn, nextUsers, state.roles);
+        }
+        if (res.ok) syncedOk = true;
+        updateConnectionStatus(conn.id, {
+          status: res.ok ? 'connected' : 'error',
+          lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+          lastMessage: res.ok
+            ? res.message || `Updated credentials for ${normalizedUser.name} in Google Sheet.`
+            : res.error || 'Failed to sync user credentials to Google Sheet.',
+        });
+      }
+
+      notifyToast(
+        'Credentials Updated Successfully',
+        syncedOk
+          ? `Username & password updated for ${normalizedUser.name}`
+          : `Saved locally for ${normalizedUser.name} (Google Sheet sync pending)`
+      );
+    },
+    [state.users, state.roles, state.connections, notifyToast]
+  );
+
   const handleInitSheets = async (conn: AppsScriptConnection) => {
     setBusyConnectionId(conn.id);
-    const res = await initializeMonthlySheets(conn, state.categories);
+    const res = await initializeMonthlySheets(
+      conn,
+      state.categories,
+      state.users,
+      state.roles
+    );
     if (res.ok && conn.target === 'unified') {
       await syncUsersAndRolesToSheet(conn, state.users, state.roles);
     }
@@ -2581,7 +2652,7 @@ export default function App() {
                     }
               )
             : prev.roles;
-        const pulledUsers =
+        const pulledUsers = ensureFixedAdminUser(
           pullUnified && res.data?.users && res.data.users.length > 0
             ? res.data.users.map((u) => {
                 const localMatch = prev.users.find((lu) => lu.id === u.id);
@@ -2597,7 +2668,8 @@ export default function App() {
                     : {}),
                 };
               })
-            : prev.users;
+            : prev.users
+        );
         const nextActiveUserId = pulledUsers.some((u) => u.id === prev.activeUserId)
           ? prev.activeUserId
           : pulledUsers[0]?.id ?? prev.activeUserId;
@@ -3188,8 +3260,9 @@ export default function App() {
               users={state.users}
               activeUser={activeUser}
               onUpdateUsers={(next) => {
-                setState((prev) => ({ ...prev, users: next }));
-                autoSyncUsersAndRoles(next, state.roles);
+                const safeUsers = ensureFixedAdminUser(next);
+                setState((prev) => ({ ...prev, users: safeUsers }));
+                autoSyncUsersAndRoles(safeUsers, state.roles);
               }}
               monthLocks={state.monthLocks}
               onUpdateMonthLocks={(next) => {
@@ -3266,11 +3339,7 @@ export default function App() {
         onClose={() => setProfileModalOpen(false)}
         activeUser={activeUser}
         users={state.users}
-        onUpdateUsers={(next) => {
-          setState((prev) => ({ ...prev, users: next }));
-          autoSyncUsersAndRoles(next, state.roles);
-        }}
-        notifyToast={notifyToast}
+        onSaveUser={handleSaveSelfCredentials}
       />
       <OfflineIndicator />
     </div>

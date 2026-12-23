@@ -124,15 +124,43 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
 
 export const DEFAULT_OFFICE_SEQUENCES: OfficeSequenceRule[] = [];
 
-export const DEFAULT_USERS: UserAccount[] = [
-  {
-    id: 'usr-1',
-    name: 'Tanvir Rahman',
-    email: 'tanvir@fiberflow.net',
-    roleId: 'role-super-admin',
-    department: 'Operations HQ',
+export const FIXED_ADMIN_ACCOUNT: UserAccount = {
+  id: 'usr-1',
+  name: 'Abu Bakkar',
+  email: 'abu@speednet',
+  roleId: 'role-super-admin',
+  department: 'IT',
+  active: true,
+};
+
+export function isFixedAdminUser(
+  user?: Pick<UserAccount, 'id' | 'email'> | null
+): boolean {
+  if (!user) return false;
+  return (
+    user.id === FIXED_ADMIN_ACCOUNT.id ||
+    user.email.trim().toLowerCase() === FIXED_ADMIN_ACCOUNT.email.toLowerCase()
+  );
+}
+
+export function ensureFixedAdminUser(users: UserAccount[]): UserAccount[] {
+  const existingMatches = users.filter((u) => isFixedAdminUser(u));
+  const preservedHash = existingMatches.find((u) => u.passwordHash)?.passwordHash;
+  const fixedAdmin: UserAccount = {
+    id: FIXED_ADMIN_ACCOUNT.id,
+    name: FIXED_ADMIN_ACCOUNT.name,
+    email: FIXED_ADMIN_ACCOUNT.email,
+    roleId: FIXED_ADMIN_ACCOUNT.roleId,
+    department: FIXED_ADMIN_ACCOUNT.department,
     active: true,
-  },
+    ...(preservedHash ? { passwordHash: preservedHash } : {}),
+  };
+  const others = users.filter((u) => !isFixedAdminUser(u));
+  return [fixedAdmin, ...others];
+}
+
+export const DEFAULT_USERS: UserAccount[] = [
+  { ...FIXED_ADMIN_ACCOUNT },
   {
     id: 'usr-2',
     name: 'Nusrat Jahan',

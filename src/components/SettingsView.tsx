@@ -32,6 +32,7 @@ import {
   isMonthSheetLocked,
 } from '../utils/portalLogic';
 import { hashStaffPassword } from '../services/authApi';
+import { FIXED_ADMIN_ACCOUNT, isFixedAdminUser } from '../data/seedData';
 import { WebPushPermissionState } from '../utils/webPush';
 
 export type SettingsTab =
@@ -170,17 +171,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [profileBusy, setProfileBusy] = useState(false);
 
+  useEffect(() => {
+    setProfileName(activeUser.name);
+    setProfileEmail(activeUser.email);
+  }, [activeUser.id, activeUser.name, activeUser.email]);
+
+  const isActiveFixedAdmin = isFixedAdminUser(activeUser);
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setProfileError('');
     setProfileSuccess('');
 
-    if (!profileName.trim()) {
+    const cleanName = isActiveFixedAdmin ? FIXED_ADMIN_ACCOUNT.name : profileName.trim();
+    const cleanEmail = isActiveFixedAdmin ? FIXED_ADMIN_ACCOUNT.email : profileEmail.trim();
+    if (!cleanName) {
       setProfileError('Name cannot be empty.');
       return;
     }
-    if (!profileEmail.trim()) {
+    if (!cleanEmail) {
       setProfileError('Username / Email cannot be empty.');
+      return;
+    }
+    const duplicate = users.find(
+      (u) =>
+        u.id !== activeUser.id &&
+        u.email.trim().toLowerCase() === cleanEmail.toLowerCase()
+    );
+    if (duplicate) {
+      setProfileError('This username / email is already used by another account.');
       return;
     }
 
@@ -190,8 +209,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         setProfileError('New password and confirmation do not match.');
         return;
       }
-      if (profileNewPassword.trim().length < 4) {
-        setProfileError('Password must be at least 4 characters.');
+      if (profileNewPassword.trim().length < 6) {
+        setProfileError('Password must be at least 6 characters long.');
         return;
       }
       setProfileBusy(true);
@@ -209,8 +228,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       u.id === activeUser.id
         ? {
             ...u,
-            name: profileName.trim(),
-            email: profileEmail.trim(),
+            name: cleanName,
+            email: cleanEmail,
             passwordHash: nextPasswordHash,
           }
         : u
@@ -277,6 +296,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newUserRoleId, setNewUserRoleId] = useState(roles[0]?.id ?? '');
   const [newUserPassword, setNewUserPassword] = useState('');
   const [addingUserBusy, setAddingUserBusy] = useState(false);
+  const [userFormError, setUserFormError] = useState('');
 
   const handleAddCategoryOption = (key: ArrayCategoryKey) => {
     const val = (categoryInputs[key] ?? '').trim();
@@ -363,13 +383,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleSaveEditedUser = () => {
     if (!editingUser || !editingUser.name.trim() || !editingUser.email.trim()) return;
+    if (isFixedAdminUser(editingUser)) {
+      setEditingUser(null);
+      return;
+    }
+    const cleanEmail = editingUser.email.trim();
+    const duplicate = users.find(
+      (u) =>
+        u.id !== editingUser.id &&
+        u.email.trim().toLowerCase() === cleanEmail.toLowerCase()
+    );
+    if (duplicate) {
+      setUserFormError('This username / email is already used by another account.');
+      return;
+    }
+    setUserFormError('');
     onUpdateUsers(
       users.map((u) =>
         u.id === editingUser.id
           ? {
               ...u,
               name: editingUser.name.trim(),
-              email: editingUser.email.trim(),
+              email: cleanEmail,
               department: editingUser.department.trim() || 'Operations',
               roleId: editingUser.roleId,
               active: u.id === activeUser.id ? true : editingUser.active,
@@ -381,7 +416,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleDeleteUser = (userId: string) => {
-    if (userId === activeUser.id) return;
+    const target = users.find((u) => u.id === userId);
+    if (userId === activeUser.id || isFixedAdminUser(target)) return;
     onUpdateUsers(users.filter((u) => u.id !== userId));
   };
 
@@ -521,20 +557,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newUserName.trim() || !newUserEmail.trim()) return;
+    setUserFormError('');
+    const cleanName = newUserName.trim();
+    const cleanEmail = newUserEmail.trim();
+    if (!cleanName || !cleanEmail) {
+      setUserFormError('Staff full name and username/email are required.');
+      return;
+    }
+    const duplicate = users.find(
+      (u) => u.email.trim().toLowerCase() === cleanEmail.toLowerCase()
+    );
+    if (duplicate) {
+      setUserFormError('This username / email already exists.');
+      return;
+    }
     let passwordHash: string | undefined;
-    if (newUserPassword.trim().length >= 6) {
-      setAddingUserBusy(true);
-      const hashed = await hashStaffPassword(newUserPassword);
-      setAddingUserBusy(false);
-      if (hashed.ok && hashed.passwordHash) {
-        passwordHash = hashed.passwordHash;
+    if (newUserPassword.trim().length > 0) {
+      if (newUserPassword.trim().length < 6) {
+        setUserFormError('Initial password must be at least 6 characters long.');
+        return;
       }
+      setAddingUserBusy(true);
+      const hashed = await hashStaffPassword(newUserPassword.trim());
+      setAddingUserBusy(false);
+      if (!hashed.ok || !hashed.passwordHash) {
+        setUserFormError(
+          hashed.error || 'Could not hash password. Check server connection and retry.'
+        );
+        return;
+      }
+      passwordHash = hashed.passwordHash;
     }
     const user: UserAccount = {
       id: `usr-${Date.now()}`,
-      name: newUserName.trim(),
-      email: newUserEmail.trim(),
+      name: cleanName,
+      email: cleanEmail,
       roleId: newUserRoleId || roles[0]?.id || '',
       department: newUserDept.trim() || 'Operations',
       active: true,
@@ -637,9 +694,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <input
                 type="text"
                 required
+                disabled={isActiveFixedAdmin}
                 value={profileName}
                 onChange={(e) => setProfileName(e.target.value)}
-                className="glass-input w-full px-3 py-2 text-xs rounded-xl"
+                className="glass-input w-full px-3 py-2 text-xs rounded-xl disabled:opacity-70 disabled:bg-slate-100/80 disabled:cursor-not-allowed"
               />
             </div>
             <div>
@@ -649,9 +707,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <input
                 type="text"
                 required
+                disabled={isActiveFixedAdmin}
                 value={profileEmail}
                 onChange={(e) => setProfileEmail(e.target.value)}
-                className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
+                className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono disabled:opacity-70 disabled:bg-slate-100/80 disabled:cursor-not-allowed"
               />
             </div>
           </div>
@@ -1432,7 +1491,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <tbody className="divide-y divide-slate-200/50 text-xs">
                   {users.map((user) => {
                     const isCurrent = user.id === activeUser.id;
-                    const isEditingRow = editingUser?.id === user.id;
+                    const isFixedAdmin = isFixedAdminUser(user);
+                    const isEditingRow = !isFixedAdmin && editingUser?.id === user.id;
                     const hasCustom = Array.isArray(user.customPermissions);
                     const effPermCount = hasCustom
                       ? user.customPermissions!.length
@@ -1451,13 +1511,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               className="glass-input px-2 py-1 text-xs rounded-lg w-36"
                             />
                           ) : (
-                            user.name
+                            <span className="inline-flex items-center gap-1.5">
+                              {user.name}
+                              {isFixedAdmin && (
+                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-blue-50 text-[#0071e3] border border-blue-200/80">
+                                  Fixed Admin
+                                </span>
+                              )}
+                            </span>
                           )}
                         </td>
                         <td className="py-2.5 px-3 font-mono text-slate-600">
                           {isEditingRow ? (
                             <input
-                              type="email"
+                              type="text"
                               value={editingUser.email}
                               onChange={(e) =>
                                 setEditingUser({ ...editingUser, email: e.target.value })
@@ -1500,7 +1567,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 </option>
                               ))}
                             </select>
-                          ) : canManageRoles ? (
+                          ) : canManageRoles && !isFixedAdmin ? (
                             <select
                               aria-label={`Role for ${user.name}`}
                               value={user.roleId}
@@ -1522,7 +1589,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               ))}
                             </select>
                           ) : (
-                            <span className="text-slate-700">
+                            <span className="text-slate-700 font-medium">
                               {roles.find((r) => r.id === user.roleId)?.name ?? 'Staff'}
                             </span>
                           )}
@@ -1530,9 +1597,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <td className="py-2.5 px-3">
                           <button
                             type="button"
-                            disabled={!canManageRoles}
+                            disabled={!canManageRoles || isFixedAdmin}
                             onClick={() => setPermModalUserId(user.id)}
-                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer disabled:opacity-60 ${
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                               hasCustom
                                 ? 'bg-blue-50 text-[#0071e3] border-blue-200 hover:bg-blue-100'
                                 : 'bg-white/80 text-slate-600 border-slate-200/80 hover:bg-white'
@@ -1620,7 +1687,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                     Signed In
                                   </span>
                                 )}
-                                {canManageRoles && (
+                                {canManageRoles && !isFixedAdmin && (
                                   <>
                                     <button
                                       type="button"
@@ -1663,60 +1730,69 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             {canManageRoles && (
-              <form
-                onSubmit={(e) => void handleAddUser(e)}
-                className="mt-4 pt-4 border-t border-slate-200/60 grid grid-cols-1 sm:grid-cols-6 gap-2.5"
-              >
-                <input
-                  type="text"
-                  required
-                  value={newUserName}
-                  onChange={(e) => setNewUserName(e.target.value)}
-                  placeholder="Staff full name"
-                  className="glass-input px-3 py-2 text-xs rounded-xl"
-                />
-                <input
-                  type="email"
-                  required
-                  value={newUserEmail}
-                  onChange={(e) => setNewUserEmail(e.target.value)}
-                  placeholder="Email address"
-                  className="glass-input px-3 py-2 text-xs rounded-xl"
-                />
-                <input
-                  type="text"
-                  value={newUserDept}
-                  onChange={(e) => setNewUserDept(e.target.value)}
-                  placeholder="Department"
-                  className="glass-input px-3 py-2 text-xs rounded-xl"
-                />
-                <select
-                  value={newUserRoleId}
-                  onChange={(e) => setNewUserRoleId(e.target.value)}
-                  className="glass-input px-3 py-2 text-xs rounded-xl"
+              <div className="mt-4 pt-4 border-t border-slate-200/60 space-y-2.5">
+                {userFormError && (
+                  <div
+                    role="alert"
+                    className="px-3.5 py-2 rounded-xl bg-rose-50 border border-rose-200 text-xs font-medium text-rose-700"
+                  >
+                    {userFormError}
+                  </div>
+                )}
+                <form
+                  onSubmit={(e) => void handleAddUser(e)}
+                  className="grid grid-cols-1 sm:grid-cols-6 gap-2.5"
                 >
-                  {roles.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.name}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="password"
-                  minLength={6}
-                  value={newUserPassword}
-                  onChange={(e) => setNewUserPassword(e.target.value)}
-                  placeholder="Initial password (optional)"
-                  className="glass-input px-3 py-2 text-xs rounded-xl"
-                />
-                <button
-                  type="submit"
-                  disabled={addingUserBusy}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl cursor-pointer whitespace-nowrap disabled:opacity-50"
-                >
-                  {addingUserBusy ? 'Saving...' : 'Add Staff Account'}
-                </button>
-              </form>
+                  <input
+                    type="text"
+                    required
+                    value={newUserName}
+                    onChange={(e) => setNewUserName(e.target.value)}
+                    placeholder="Staff full name"
+                    className="glass-input px-3 py-2 text-xs rounded-xl"
+                  />
+                  <input
+                    type="text"
+                    required
+                    value={newUserEmail}
+                    onChange={(e) => setNewUserEmail(e.target.value)}
+                    placeholder="Username or email"
+                    className="glass-input px-3 py-2 text-xs rounded-xl font-mono"
+                  />
+                  <input
+                    type="text"
+                    value={newUserDept}
+                    onChange={(e) => setNewUserDept(e.target.value)}
+                    placeholder="Department"
+                    className="glass-input px-3 py-2 text-xs rounded-xl"
+                  />
+                  <select
+                    value={newUserRoleId}
+                    onChange={(e) => setNewUserRoleId(e.target.value)}
+                    className="glass-input px-3 py-2 text-xs rounded-xl"
+                  >
+                    {roles.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="password"
+                    value={newUserPassword}
+                    onChange={(e) => setNewUserPassword(e.target.value)}
+                    placeholder="Password (min 6, optional)"
+                    className="glass-input px-3 py-2 text-xs rounded-xl"
+                  />
+                  <button
+                    type="submit"
+                    disabled={addingUserBusy}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  >
+                    {addingUserBusy ? 'Saving...' : 'Add Staff Account'}
+                  </button>
+                </form>
+              </div>
             )}
           </section>
 

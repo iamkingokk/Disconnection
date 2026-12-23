@@ -68,7 +68,7 @@ const AUTO_CREATED_SHEETS = [
   { name: 'Task List', desc: 'Single tab · Stage 2 caller tasks' },
   { name: 'Jan – Dec (12 Tabs)', desc: 'Monthly Product Collection tabs' },
   { name: 'Call_Logs', desc: 'Monthly agent call history' },
-  { name: 'Users & Roles', desc: 'Staff accounts, roles & permissions' },
+  { name: 'Users & Roles', desc: 'Login Username / Email, Password Hash, roles & permissions' },
   { name: 'Settings', desc: 'Dropdown categories & call reason rules' },
 ];
 
