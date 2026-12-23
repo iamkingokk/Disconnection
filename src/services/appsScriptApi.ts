@@ -3,7 +3,10 @@ import {
   CallLogEntry,
   PhoneCallRecord,
   ProductCollectionRecord,
+  RoleDefinition,
+  SystemCategories,
   TaskItem,
+  UserAccount,
 } from '../types/portal';
 import {
   formatBangladeshMobile,
@@ -117,6 +120,32 @@ async function callAppsScriptProxy<T = Record<string, unknown>>(
   }
 }
 
+export interface ServerGasConfig {
+  ok: boolean;
+  configured: boolean;
+  webAppUrl: string;
+}
+
+export async function fetchServerGasConfig(): Promise<ServerGasConfig> {
+  try {
+    const res = await fetch('/api/gas-proxy', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      return { ok: false, configured: false, webAppUrl: '' };
+    }
+    const json = (await res.json()) as Partial<ServerGasConfig>;
+    return {
+      ok: Boolean(json.ok),
+      configured: Boolean(json.configured && json.webAppUrl),
+      webAppUrl: typeof json.webAppUrl === 'string' ? json.webAppUrl.trim() : '',
+    };
+  } catch {
+    return { ok: false, configured: false, webAppUrl: '' };
+  }
+}
+
 export async function testAppsScriptConnection(
   connection: AppsScriptConnection
 ): Promise<GasApiResponse> {
@@ -127,21 +156,22 @@ export async function testAppsScriptConnection(
 }
 
 export async function initializeMonthlySheets(
-  connection: AppsScriptConnection
+  connection: AppsScriptConnection,
+  categories?: SystemCategories
 ): Promise<GasApiResponse> {
   return callAppsScriptProxy(connection.webAppUrl, 'initSheets', {
     target: connection.target,
+    ...(categories ? { categories } : {}),
   });
 }
 
 export async function syncProductRecordToSheet(
   connection: AppsScriptConnection,
-  record: ProductCollectionRecord,
-  mode: 'upsert' | 'delete' = 'upsert'
+  record: ProductCollectionRecord
 ): Promise<GasApiResponse> {
   return callAppsScriptProxy(
     connection.webAppUrl,
-    mode === 'delete' ? 'deleteProduct' : 'upsertProduct',
+    'upsertProduct',
     {
       month: record.month,
       record: normalizeProductDates(record),
@@ -181,13 +211,36 @@ export async function syncCallLogToSheet(
   });
 }
 
+export async function syncUsersAndRolesToSheet(
+  connection: AppsScriptConnection,
+  users: UserAccount[],
+  roles: RoleDefinition[]
+): Promise<GasApiResponse> {
+  return callAppsScriptProxy(connection.webAppUrl, 'syncUsersRoles', {
+    users,
+    roles,
+  });
+}
+
+export async function syncCategoriesToSheet(
+  connection: AppsScriptConnection,
+  categories: SystemCategories
+): Promise<GasApiResponse> {
+  return callAppsScriptProxy(connection.webAppUrl, 'syncCategories', {
+    categories,
+  });
+}
+
 export async function syncAllRecordsToSheet(
   connection: AppsScriptConnection,
   products: ProductCollectionRecord[],
   phoneCalls: PhoneCallRecord[],
   tasks: TaskItem[] = [],
   callLogs: CallLogEntry[] = [],
-  only?: Array<'products' | 'phoneCalls' | 'tasks' | 'callLogs'>
+  only?: Array<'products' | 'phoneCalls' | 'tasks' | 'callLogs'>,
+  users: UserAccount[] = [],
+  roles: RoleDefinition[] = [],
+  categories?: SystemCategories
 ): Promise<GasApiResponse> {
   const allowProducts = !only || only.includes('products');
   const allowPhoneCalls = !only || only.includes('phoneCalls');
@@ -211,8 +264,21 @@ export async function syncAllRecordsToSheet(
     allowCallLogs &&
     callLogs.length > 0 &&
     (connection.target === 'phone_call' || connection.target === 'unified');
+  const syncUsersRoles =
+    !only &&
+    connection.target === 'unified' &&
+    (users.length > 0 || roles.length > 0);
+  const syncCategories =
+    !only && connection.target === 'unified' && Boolean(categories);
 
-  if (!syncProducts && !syncPhoneCalls && !syncTasks && !syncCallLogs) {
+  if (
+    !syncProducts &&
+    !syncPhoneCalls &&
+    !syncTasks &&
+    !syncCallLogs &&
+    !syncUsersRoles &&
+    !syncCategories
+  ) {
     return {
       ok: true,
       message: 'No non-empty local datasets to push (Google Sheet preserved).',
@@ -225,10 +291,15 @@ export async function syncAllRecordsToSheet(
     syncPhoneCalls,
     syncTasks,
     syncCallLogs,
+    syncUsersRoles,
+    syncCategories,
     products: syncProducts ? products.map(normalizeProductDates) : [],
     phoneCalls: syncPhoneCalls ? phoneCalls.map(normalizePhoneCallDates) : [],
     tasks: syncTasks ? tasks.map(normalizeTaskDates) : [],
     callLogs: syncCallLogs ? callLogs.map(normalizeCallLogDates) : [],
+    users: syncUsersRoles ? users : [],
+    roles: syncUsersRoles ? roles : [],
+    categories: syncCategories ? categories : undefined,
   });
 }
 
@@ -312,6 +383,9 @@ export async function pullAllRecordsFromSheet(
     phoneCalls?: PhoneCallRecord[];
     tasks?: TaskItem[];
     callLogs?: CallLogEntry[];
+    users?: UserAccount[];
+    roles?: RoleDefinition[];
+    categories?: Partial<SystemCategories>;
   }>
 > {
   return callAppsScriptProxy(connection.webAppUrl, 'fetchAll', {
@@ -321,13 +395,16 @@ export async function pullAllRecordsFromSheet(
 
 export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * ============================================================================
- * FiberFlow Portal — Google Apps Script API Backend (Code.gs / .js)
+ * SpeedNet Khulna Disconnection Portal — Google Apps Script API Backend
  * ============================================================================
  * Sheet Architecture:
  * - "Phone Call"   -> Single page/tab for all Expired & Lock phone call records
  * - "Task List"    -> Single page/tab for caller-scoped pending tasks
  * - "Jan".."Dec"   -> 12 separate monthly tabs for Product Collection
  * - "Call_Logs"    -> Monthly agent call history
+ * - "Users"        -> Staff accounts, assigned roles & custom permissions
+ * - "Roles"        -> Role definitions & permission keys
+ * - "Settings"     -> Dropdown categories (Plans, Reasons, Line Categories, Open By, Call Reasons, Equipment Status)
  *
  * Deployment Steps:
  * 1. Open your Google Sheet -> Extensions -> Apps Script
@@ -335,7 +412,7 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * 3. Click Deploy -> New deployment -> Select type: "Web app"
  * 4. Execute as: "Me" | Who has access: "Anyone"
  * 5. Authorize permissions, copy the Web App URL (https://script.google.com/macros/s/.../exec)
- * 6. Paste the URL in FiberFlow Portal -> Google Sheet API -> Click "Test API" & "Init All Sheets"
+ * 6. Paste the URL in SpeedNet Khulna Disconnection Portal -> Google Sheet API -> Click "Test API" & "Init All Sheets"
  * ============================================================================
  */
 
@@ -343,13 +420,19 @@ const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov
 const FULL_MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 const PHONE_CALL_SHEET_NAME = 'Phone Call';
 const TASK_LIST_SHEET_NAME = 'Task List';
+const USERS_SHEET_NAME = 'Users';
+const ROLES_SHEET_NAME = 'Roles';
+const SETTINGS_SHEET_NAME = 'Settings';
 const SHEET_DATE_NUMBER_FORMAT = 'd mmmm yyyy';
 
 const PRODUCT_HEADERS = [
   'S/L No','User Name','User ID','User Address','Mobile Number','Plan',
   'Reason for Leaving','Line Category','End Date','Opening Date',
   'ONU Serial No.','ONU','Fiber','TJ','Adapter','Remarks','Input By','Open By',
-  'Task ID','Assigned User'
+  'Task ID','Assigned User','Assigned User ID','Reconnect Month',
+  'Reconnect Call Date','Reconnect Call Completed','Pending Call By',
+  'Pending Call Remarks','Pending Last Called At','Pending Follow-Up Date',
+  'Cust ID','Assigned By','Assigned At','Task Alert Pending','Product Recovery Date'
 ];
 
 const PHONE_CALL_HEADERS = [
@@ -357,19 +440,34 @@ const PHONE_CALL_HEADERS = [
   'Mobile','Created','Status','Flat/Level','House','Road','Area','IP','POP',
   'Group','Net Bill','VLAN/Box','NID','Email','Discount','Bill Cycle','Remarks',
   'DoB','Used Months','District','Thana','Call By','1st Call Remarks',
-  '2nd Call Remarks','Reason','Last Called At','Done For Task','Task ID'
+  '2nd Call Remarks','Reason','Last Called At','Done For Task','Task ID',
+  'Archived From Queue','Marked Active Outside','Needs Recall','Follow-Up Date',
+  'Follow-Up Resolved','Call By User ID'
 ];
 
 const TASK_LIST_HEADERS = [
   'Task ID','SN','Cust ID','Username','Name','Mobile','Address','Plan',
   'Call Status','Call Reason','Call Remarks','Call By','Called At','Status',
   'Assigned User','Target Month','Assigned By','Assigned At','Product Collection ID',
-  'Call By User ID','Reason for Leaving'
+  'Call By User ID','Reason for Leaving','Reconnect Month','Reconnect Call Date',
+  'Assigned User ID','Product Recovery Date','Manual Task'
 ];
 
 const CALL_LOG_HEADERS = [
   'Log ID','Call Date','Month','Year','Call By','Username','Customer Name',
-  'Mobile','Status','Reason','1st Call Remarks','2nd Call Remarks'
+  'Mobile','Status','Reason','1st Call Remarks','2nd Call Remarks','Call By User ID'
+];
+
+const USER_HEADERS = [
+  'User ID','Name','Email','Department','Role ID','Role Name','Active','Custom Permissions','Password Hash'
+];
+
+const ROLE_HEADERS = [
+  'Role ID','Role Name','Description','Permissions'
+];
+
+const SETTINGS_HEADERS = [
+  'Setting Key','Option Name','Values'
 ];
 
 function jsonResponse(obj) {
@@ -433,6 +531,87 @@ function formatTextColumnsInSheet_(sheet, startRow, numRows, colIndices) {
   }
 }
 
+function ensureTrailingHeaders_(sheet, headerRow, headers, bgColor) {
+  if (!sheet || !headers || !headers.length) return;
+  const currentHeaders = sheet.getRange(headerRow, 1, 1, headers.length).getValues()[0];
+  let updated = false;
+  for (let i = 0; i < headers.length; i++) {
+    if (String(currentHeaders[i] || '').trim() === '') {
+      sheet.getRange(headerRow, i + 1)
+        .setValue(headers[i])
+        .setFontWeight('bold')
+        .setBackground(bgColor);
+      updated = true;
+    }
+  }
+  if (updated) {
+    sheet.setFrozenRows(headerRow);
+  }
+}
+
+function buildProductRowValues_(r, ss) {
+  return [
+    r.slNo, r.userName, r.userId, r.userAddress, formatMobileForSheet_(r.mobileNumber), r.plan,
+    r.reasonForLeaving, r.lineCategory,
+    formatPortalDateForSheet_(r.endDate, ss),
+    formatPortalDateForSheet_(r.openingDate, ss),
+    r.onuSerialNo, r.onu, r.fiber, r.tj, r.adapter, r.remarks,
+    r.inputBy, r.openBy, r.taskId || '', r.assignedUserName || r.openBy || '',
+    r.assignedUserId || '', r.reconnectMonth || '',
+    formatPortalDateForSheet_(r.reconnectCallDate || '', ss),
+    r.reconnectCallCompleted ? 'Completed' : (r.reconnectMonth || r.reconnectCallDate ? 'Pending' : ''),
+    r.pendingCallBy || '', r.pendingCallRemarks || '',
+    formatPortalDateForSheet_(r.pendingLastCalledAt || '', ss),
+    formatPortalDateForSheet_(r.pendingFollowUpDate || '', ss),
+    r.custId || '',
+    r.assignedBy || r.inputBy || '',
+    formatPortalDateForSheet_(r.assignedAt || '', ss),
+    r.taskAlertPending ? 'Pending' : '',
+    formatPortalDateForSheet_(r.productRecoveryDate || '', ss)
+  ];
+}
+
+function buildPhoneCallRowValues_(r, ss) {
+  return [
+    r.sn, r.custId, r.username, r.name, r.packageName, r.balance,
+    formatPortalDateForSheet_(r.expDate, ss),
+    formatPortalDateForSheet_(r.lastLogout, ss),
+    formatMobileForSheet_(r.mobile),
+    formatPortalDateForSheet_(r.created, ss),
+    r.status, r.flatLevel, r.house, r.road,
+    r.area, r.ip, r.pop, r.group, r.netBill, r.vlanBox, r.nid, r.email,
+    r.discount, r.billCycle, r.remarks,
+    formatPortalDateForSheet_(r.dob, ss),
+    r.usedMonths, r.district,
+    r.thana, r.callBy, r.firstCallRemarks, r.secondCallRemarks, r.reason,
+    formatPortalDateForSheet_(r.lastCalledAt || '', ss),
+    r.doneForTask ? 'Done' : '', r.taskId || '',
+    r.archivedFromQueue ? 'Archived' : '',
+    r.markedActiveOutside ? 'Active' : '',
+    r.needsRecall ? 'Yes' : '',
+    formatPortalDateForSheet_(r.followUpDate || '', ss),
+    r.followUpResolved ? 'Yes' : '',
+    r.callByUserId || ''
+  ];
+}
+
+function buildTaskRowValues_(t, ss) {
+  return [
+    t.id, t.sn, t.custId, t.username, t.name, formatMobileForSheet_(t.mobile), t.address, t.packagePlan,
+    t.callStatus, t.callReason, t.callRemarks || '', t.callBy,
+    formatPortalDateForSheet_(t.calledAt, ss),
+    t.status,
+    t.assignedUserName || '', t.targetMonth || '', t.assignedBy || '',
+    formatPortalDateForSheet_(t.assignedAt || '', ss),
+    t.productCollectionId || '', t.callByUserId || '', t.reasonForLeaving || '',
+    t.reconnectMonth || '',
+    formatPortalDateForSheet_(t.reconnectCallDate || '', ss),
+    t.assignedUserId || '',
+    formatPortalDateForSheet_(t.productRecoveryDate || '', ss),
+    t.isManualTask ? 'Yes' : ''
+  ];
+}
+
 function getOrRenameSheet(ss, targetName, legacyNames) {
   let sheet = ss.getSheetByName(targetName);
   if (!sheet && legacyNames && legacyNames.length) {
@@ -463,6 +642,8 @@ function ensureMonthlySheets(ss) {
         .setFontWeight('bold')
         .setBackground('#e0f2fe');
       sheet.setFrozenRows(1);
+    } else {
+      ensureTrailingHeaders_(sheet, 1, PRODUCT_HEADERS, '#e0f2fe');
     }
   });
 }
@@ -477,6 +658,11 @@ function ensurePhoneCallSheet(ss) {
       .setFontWeight('bold')
       .setBackground('#e0f2fe');
     sheet.setFrozenRows(2);
+  } else {
+    const row2User = sheet.getLastRow() >= 2 ? String(sheet.getRange(2, 3).getValue() || '').trim().toLowerCase() : '';
+    const row1User = String(sheet.getRange(1, 3).getValue() || '').trim().toLowerCase();
+    const headerRow = row2User === 'username' || row1User !== 'username' ? 2 : 1;
+    ensureTrailingHeaders_(sheet, headerRow, PHONE_CALL_HEADERS, '#e0f2fe');
   }
   return sheet;
 }
@@ -489,6 +675,8 @@ function ensureTaskListSheet(ss) {
       .setFontWeight('bold')
       .setBackground('#fef3c7');
     sheet.setFrozenRows(1);
+  } else {
+    ensureTrailingHeaders_(sheet, 1, TASK_LIST_HEADERS, '#fef3c7');
   }
   return sheet;
 }
@@ -504,14 +692,148 @@ function ensureCallLogsSheet(ss) {
       .setFontWeight('bold')
       .setBackground('#dbeafe');
     sheet.setFrozenRows(1);
+  } else {
+    ensureTrailingHeaders_(sheet, 1, CALL_LOG_HEADERS, '#dbeafe');
   }
   return sheet;
+}
+
+function ensureRolesSheet(ss) {
+  const sheet = getOrRenameSheet(ss, ROLES_SHEET_NAME, ['roles']);
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(ROLE_HEADERS);
+    sheet.getRange(1, 1, 1, ROLE_HEADERS.length)
+      .setFontWeight('bold')
+      .setBackground('#ede9fe');
+    sheet.setFrozenRows(1);
+  } else {
+    ensureTrailingHeaders_(sheet, 1, ROLE_HEADERS, '#ede9fe');
+  }
+  return sheet;
+}
+
+function ensureUsersSheet(ss) {
+  const sheet = getOrRenameSheet(ss, USERS_SHEET_NAME, ['users', 'Staff']);
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(USER_HEADERS);
+    sheet.getRange(1, 1, 1, USER_HEADERS.length)
+      .setFontWeight('bold')
+      .setBackground('#dcfce7');
+    sheet.setFrozenRows(1);
+  } else {
+    ensureTrailingHeaders_(sheet, 1, USER_HEADERS, '#dcfce7');
+  }
+  return sheet;
+}
+
+function syncRolesSheet_(ss, roles) {
+  const sheet = ensureRolesSheet(ss);
+  if (sheet.getLastRow() > 1) {
+    sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.max(sheet.getLastColumn(), ROLE_HEADERS.length)).clearContent();
+  }
+  if (!roles || !roles.length) return;
+  const matrix = roles.map(function(r) {
+    return [
+      r.id || '',
+      r.name || '',
+      r.description || '',
+      Array.isArray(r.permissions) ? r.permissions.join(', ') : ''
+    ];
+  });
+  sheet.getRange(2, 1, matrix.length, ROLE_HEADERS.length).setValues(matrix);
+}
+
+function ensureSettingsSheet(ss) {
+  const sheet = getOrRenameSheet(ss, SETTINGS_SHEET_NAME, ['Portal Settings', 'Dropdown Settings', 'Categories']);
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(SETTINGS_HEADERS);
+    sheet.getRange(1, 1, 1, SETTINGS_HEADERS.length)
+      .setFontWeight('bold')
+      .setBackground('#dbeafe');
+    sheet.setFrozenRows(1);
+    sheet.setColumnWidth(1, 170);
+    sheet.setColumnWidth(2, 220);
+    sheet.setColumnWidth(3, 540);
+  } else {
+    ensureTrailingHeaders_(sheet, 1, SETTINGS_HEADERS, '#dbeafe');
+  }
+  return sheet;
+}
+
+function serializeSettingList_(arr) {
+  if (!Array.isArray(arr) || !arr.length) return '';
+  const hasComma = arr.some(function(item) {
+    return String(item || '').indexOf(',') !== -1;
+  });
+  return hasComma ? JSON.stringify(arr) : arr.join(', ');
+}
+
+function parseSettingList_(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return [];
+  if (s.charAt(0) === '[') {
+    try {
+      const parsed = JSON.parse(s);
+      if (Array.isArray(parsed)) {
+        return parsed.map(function(v) { return String(v || '').trim(); }).filter(Boolean);
+      }
+    } catch (err) {}
+  }
+  return s.split(',').map(function(v) { return v.trim(); }).filter(Boolean);
+}
+
+function syncSettingsSheet_(ss, categories) {
+  const sheet = ensureSettingsSheet(ss);
+  if (!categories) return;
+  const rows = [
+    ['plans', 'Plans / Packages', serializeSettingList_(categories.plans)],
+    ['reasonsForLeaving', 'Reasons for Leaving', serializeSettingList_(categories.reasonsForLeaving)],
+    ['lineCategories', 'Line Categories', serializeSettingList_(categories.lineCategories)],
+    ['openByStaff', 'Open By Technicians', serializeSettingList_(categories.openByStaff)],
+    ['callReasons', 'Phone Call Reasons', serializeSettingList_(categories.callReasons)],
+    ['equipmentStatuses', 'Equipment Status Options', serializeSettingList_(categories.equipmentStatuses)],
+    ['callReasonRules', 'Phone Call Reason Rules', JSON.stringify(categories.callReasonRules || {})]
+  ];
+  if (sheet.getLastRow() > 1) {
+    sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.max(sheet.getLastColumn(), SETTINGS_HEADERS.length)).clearContent();
+  }
+  sheet.getRange(2, 1, rows.length, SETTINGS_HEADERS.length).setValues(rows);
+}
+
+function syncUsersSheet_(ss, users, roles) {
+  const sheet = ensureUsersSheet(ss);
+  if (sheet.getLastRow() > 1) {
+    sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.max(sheet.getLastColumn(), USER_HEADERS.length)).clearContent();
+  }
+  if (!users || !users.length) return;
+  const roleMap = {};
+  (roles || []).forEach(function(r) {
+    if (r && r.id) roleMap[r.id] = r.name || '';
+  });
+  const matrix = users.map(function(u) {
+    let customStr = '';
+    if (Array.isArray(u.customPermissions)) {
+      customStr = u.customPermissions.length ? u.customPermissions.join(', ') : '__NONE__';
+    }
+    return [
+      u.id || '',
+      u.name || '',
+      u.email || '',
+      u.department || '',
+      u.roleId || '',
+      roleMap[u.roleId] || '',
+      u.active === false ? 'Disabled' : 'Active',
+      customStr,
+      u.passwordHash || ''
+    ];
+  });
+  sheet.getRange(2, 1, matrix.length, USER_HEADERS.length).setValues(matrix);
 }
 
 function doGet() {
   return jsonResponse({
     ok: true,
-    service: 'FiberFlow Portal Apps Script API',
+    service: 'SpeedNet Khulna Disconnection Portal Apps Script API',
     message: 'API endpoint is active and ready for POST requests.'
   });
 }
@@ -546,6 +868,15 @@ function doPost(e) {
         ensureTaskListSheet(ss);
         created.push('Task List (single sheet)');
       }
+      if (target === 'unified') {
+        ensureUsersSheet(ss);
+        ensureRolesSheet(ss);
+        const settingsSheet = ensureSettingsSheet(ss);
+        if (settingsSheet.getLastRow() <= 1 && body.categories) {
+          syncSettingsSheet_(ss, body.categories);
+        }
+        created.push('Users, Roles & Settings');
+      }
       return jsonResponse({
         ok: true,
         message: 'Created/verified: ' + created.join(', ') + '.'
@@ -559,15 +890,12 @@ function doPost(e) {
       if (!targetUserId) {
         return jsonResponse({ ok: false, error: 'User ID (Username) is required.' });
       }
-      const sheet = ss.getSheetByName(body.month || r.month);
-      const rowValues = [
-        r.slNo, r.userName, r.userId, r.userAddress, formatMobileForSheet_(r.mobileNumber), r.plan,
-        r.reasonForLeaving, r.lineCategory,
-        formatPortalDateForSheet_(r.endDate, ss),
-        formatPortalDateForSheet_(r.openingDate, ss),
-        r.onuSerialNo, r.onu, r.fiber, r.tj, r.adapter, r.remarks,
-        r.inputBy, r.openBy, r.taskId || '', r.assignedUserName || r.openBy || ''
-      ];
+      const monthName = body.month || r.month;
+      const sheet = ss.getSheetByName(monthName);
+      if (!sheet) {
+        return jsonResponse({ ok: false, error: 'Invalid month sheet: ' + monthName });
+      }
+      const rowValues = buildProductRowValues_(r, ss);
       const data = sheet.getDataRange().getValues();
       let foundRow = -1;
       for (let i = 1; i < data.length; i++) {
@@ -579,26 +907,15 @@ function doPost(e) {
       const writtenRow = foundRow > 0 ? foundRow : sheet.getLastRow() + 1;
       formatTextColumnsInSheet_(sheet, writtenRow, 1, [5]);
       sheet.getRange(writtenRow, 1, 1, PRODUCT_HEADERS.length).setValues([rowValues]);
-      formatDateColumnsInSheet_(sheet, writtenRow, 1, [9, 10]);
+      formatDateColumnsInSheet_(sheet, writtenRow, 1, [9, 10, 23, 27, 28, 33]);
       return jsonResponse({ ok: true, message: 'Saved to ' + sheet.getName() + ' sheet.' });
     }
 
     if (action === 'deleteProduct') {
-      ensureMonthlySheets(ss);
-      const r = body.record || {};
-      const targetUserId = String(r.userId || '').trim().toLowerCase();
-      if (!targetUserId) {
-        return jsonResponse({ ok: false, error: 'User ID (Username) is required.' });
-      }
-      const sheet = ss.getSheetByName(body.month || r.month);
-      const data = sheet.getDataRange().getValues();
-      for (let i = data.length - 1; i >= 1; i--) {
-        if (String(data[i][2]).trim().toLowerCase() === targetUserId) {
-          sheet.deleteRow(i + 1);
-          break;
-        }
-      }
-      return jsonResponse({ ok: true, message: 'Removed from ' + sheet.getName() + ' sheet.' });
+      return jsonResponse({
+        ok: false,
+        error: 'Deleting Product Collection records is disabled.'
+      });
     }
 
     if (action === 'upsertPhoneCall') {
@@ -609,38 +926,26 @@ function doPost(e) {
         return jsonResponse({ ok: false, error: 'Username is required (Cust ID alone is not unique).' });
       }
       const data = sheet.getDataRange().getValues();
+      const startScan = (data[1] && String(data[1][2] || '').trim().toLowerCase() === 'username') ? 2 : 1;
       let foundRow = -1;
-      for (let i = 2; i < data.length; i++) {
+      for (let i = startScan; i < data.length; i++) {
         if (String(data[i][2]).trim().toLowerCase() === targetUser) {
           foundRow = i + 1;
           break;
         }
       }
-      const rowValues = [
-        r.sn, r.custId, r.username, r.name, r.packageName, r.balance,
-        formatPortalDateForSheet_(r.expDate, ss),
-        formatPortalDateForSheet_(r.lastLogout, ss),
-        formatMobileForSheet_(r.mobile),
-        formatPortalDateForSheet_(r.created, ss),
-        r.status, r.flatLevel, r.house, r.road,
-        r.area, r.ip, r.pop, r.group, r.netBill, r.vlanBox, r.nid, r.email,
-        r.discount, r.billCycle, r.remarks,
-        formatPortalDateForSheet_(r.dob, ss),
-        r.usedMonths, r.district,
-        r.thana, r.callBy, r.firstCallRemarks, r.secondCallRemarks, r.reason,
-        formatPortalDateForSheet_(r.lastCalledAt || new Date(), ss),
-        r.doneForTask ? 'Done' : '', r.taskId || ''
-      ];
-      const writtenRow = foundRow > 0 ? foundRow : Math.max(sheet.getLastRow() + 1, 3);
+      const rowValues = buildPhoneCallRowValues_(r, ss);
+      const minDataRow = startScan + 1;
+      const writtenRow = foundRow > 0 ? foundRow : Math.max(sheet.getLastRow() + 1, minDataRow);
       formatTextColumnsInSheet_(sheet, writtenRow, 1, [9]);
       sheet.getRange(writtenRow, 1, 1, PHONE_CALL_HEADERS.length).setValues([rowValues]);
-      formatDateColumnsInSheet_(sheet, writtenRow, 1, [7, 8, 10, 26, 34]);
+      formatDateColumnsInSheet_(sheet, writtenRow, 1, [7, 8, 10, 26, 34, 40]);
       return jsonResponse({ ok: true, message: 'Synced to Phone Call sheet for ' + r.username });
     }
 
     if (action === 'upsertTask') {
       const sheet = ensureTaskListSheet(ss);
-      const t = body.record;
+      const t = body.record || {};
       const data = sheet.getDataRange().getValues();
       let foundRow = -1;
       for (let i = 1; i < data.length; i++) {
@@ -649,19 +954,11 @@ function doPost(e) {
           break;
         }
       }
-      const rowValues = [
-        t.id, t.sn, t.custId, t.username, t.name, formatMobileForSheet_(t.mobile), t.address, t.packagePlan,
-        t.callStatus, t.callReason, t.callRemarks || '', t.callBy,
-        formatPortalDateForSheet_(t.calledAt, ss),
-        t.status,
-        t.assignedUserName || '', t.targetMonth || '', t.assignedBy || '',
-        formatPortalDateForSheet_(t.assignedAt || '', ss),
-        t.productCollectionId || '', t.callByUserId || '', t.reasonForLeaving || ''
-      ];
+      const rowValues = buildTaskRowValues_(t, ss);
       const writtenRow = foundRow > 0 ? foundRow : sheet.getLastRow() + 1;
       formatTextColumnsInSheet_(sheet, writtenRow, 1, [6]);
       sheet.getRange(writtenRow, 1, 1, TASK_LIST_HEADERS.length).setValues([rowValues]);
-      formatDateColumnsInSheet_(sheet, writtenRow, 1, [13, 18]);
+      formatDateColumnsInSheet_(sheet, writtenRow, 1, [13, 18, 23, 25]);
       return jsonResponse({ ok: true, message: 'Synced Task ' + t.id + ' to Task List sheet.' });
     }
 
@@ -680,15 +977,41 @@ function doPost(e) {
 
     if (action === 'logCallEntry') {
       const sheet = ensureCallLogsSheet(ss);
-      const l = body.record;
+      const l = body.record || {};
       const writtenRow = sheet.getLastRow() + 1;
       formatTextColumnsInSheet_(sheet, writtenRow, 1, [8]);
       sheet.getRange(writtenRow, 1, 1, CALL_LOG_HEADERS.length).setValues([[
         l.id, formatPortalDateForSheet_(l.calledAt, ss), l.month, l.year, l.callBy, l.username, l.customerName,
-        formatMobileForSheet_(l.mobile), l.status, l.reason, l.firstCallRemarks || '', l.secondCallRemarks || ''
+        formatMobileForSheet_(l.mobile), l.status, l.reason, l.firstCallRemarks || '', l.secondCallRemarks || '',
+        l.callByUserId || ''
       ]]);
       formatDateColumnsInSheet_(sheet, writtenRow, 1, [2]);
       return jsonResponse({ ok: true, message: 'Logged monthly call entry.' });
+    }
+
+    if (action === 'syncUsersRoles') {
+      const rolesList = Array.isArray(body.roles) ? body.roles : [];
+      const usersList = Array.isArray(body.users) ? body.users : [];
+      if (rolesList.length) syncRolesSheet_(ss, rolesList);
+      else ensureRolesSheet(ss);
+      if (usersList.length) syncUsersSheet_(ss, usersList, rolesList);
+      else ensureUsersSheet(ss);
+      return jsonResponse({
+        ok: true,
+        message: 'Synced ' + usersList.length + ' user(s) & ' + rolesList.length + ' role(s) to Google Sheet.'
+      });
+    }
+
+    if (action === 'syncCategories') {
+      if (body.categories) {
+        syncSettingsSheet_(ss, body.categories);
+      } else {
+        ensureSettingsSheet(ss);
+      }
+      return jsonResponse({
+        ok: true,
+        message: 'Synced Settings dropdown options to Google Sheet.'
+      });
     }
 
     if (action === 'upsertProductsBatch') {
@@ -715,19 +1038,12 @@ function doPost(e) {
         byMonth[month].forEach(function(r) {
           const targetUserId = String(r.userId || '').trim().toLowerCase();
           if (!targetUserId) return;
-          const rowValues = [
-            r.slNo, r.userName, r.userId, r.userAddress, formatMobileForSheet_(r.mobileNumber), r.plan,
-            r.reasonForLeaving, r.lineCategory,
-            formatPortalDateForSheet_(r.endDate, ss),
-            formatPortalDateForSheet_(r.openingDate, ss),
-            r.onuSerialNo, r.onu, r.fiber, r.tj, r.adapter, r.remarks,
-            r.inputBy, r.openBy, r.taskId || '', r.assignedUserName || r.openBy || ''
-          ];
+          const rowValues = buildProductRowValues_(r, ss);
           const existingRow = rowMap[targetUserId];
           if (existingRow) {
             formatTextColumnsInSheet_(sheet, existingRow, 1, [5]);
             sheet.getRange(existingRow, 1, 1, PRODUCT_HEADERS.length).setValues([rowValues]);
-            formatDateColumnsInSheet_(sheet, existingRow, 1, [9, 10]);
+            formatDateColumnsInSheet_(sheet, existingRow, 1, [9, 10, 23, 27, 28, 33]);
             updatedCount += 1;
           } else {
             toAppend.push(rowValues);
@@ -739,7 +1055,7 @@ function doPost(e) {
           const startRow = sheet.getLastRow() + 1;
           formatTextColumnsInSheet_(sheet, startRow, toAppend.length, [5]);
           sheet.getRange(startRow, 1, toAppend.length, PRODUCT_HEADERS.length).setValues(toAppend);
-          formatDateColumnsInSheet_(sheet, startRow, toAppend.length, [9, 10]);
+          formatDateColumnsInSheet_(sheet, startRow, toAppend.length, [9, 10, 23, 27, 28, 33]);
         }
       });
       return jsonResponse({
@@ -752,7 +1068,7 @@ function doPost(e) {
       const sheet = ensurePhoneCallSheet(ss);
       const records = Array.isArray(body.records) ? body.records : [];
       const existingData = sheet.getDataRange().getValues();
-      const startScan = (existingData[1] && String(existingData[1][2] || '').toLowerCase() === 'username') ? 2 : 1;
+      const startScan = (existingData[1] && String(existingData[1][2] || '').trim().toLowerCase() === 'username') ? 2 : 1;
       const rowMap = {};
       for (let i = startScan; i < existingData.length; i++) {
         const uname = String(existingData[i][2] || '').trim().toLowerCase();
@@ -764,26 +1080,12 @@ function doPost(e) {
       records.forEach(function(r) {
         const targetUser = String(r.username || '').trim().toLowerCase();
         if (!targetUser) return;
-        const rowValues = [
-          r.sn, r.custId, r.username, r.name, r.packageName, r.balance,
-          formatPortalDateForSheet_(r.expDate, ss),
-          formatPortalDateForSheet_(r.lastLogout, ss),
-          formatMobileForSheet_(r.mobile),
-          formatPortalDateForSheet_(r.created, ss),
-          r.status, r.flatLevel, r.house, r.road,
-          r.area, r.ip, r.pop, r.group, r.netBill, r.vlanBox, r.nid, r.email,
-          r.discount, r.billCycle, r.remarks,
-          formatPortalDateForSheet_(r.dob, ss),
-          r.usedMonths, r.district,
-          r.thana, r.callBy, r.firstCallRemarks, r.secondCallRemarks, r.reason,
-          formatPortalDateForSheet_(r.lastCalledAt || '', ss),
-          r.doneForTask ? 'Done' : '', r.taskId || ''
-        ];
+        const rowValues = buildPhoneCallRowValues_(r, ss);
         const existingRow = rowMap[targetUser];
         if (existingRow && existingRow > 0) {
           formatTextColumnsInSheet_(sheet, existingRow, 1, [9]);
           sheet.getRange(existingRow, 1, 1, PHONE_CALL_HEADERS.length).setValues([rowValues]);
-          formatDateColumnsInSheet_(sheet, existingRow, 1, [7, 8, 10, 26, 34]);
+          formatDateColumnsInSheet_(sheet, existingRow, 1, [7, 8, 10, 26, 34, 40]);
           updatedCount += 1;
         } else if (!existingRow) {
           toAppend.push(rowValues);
@@ -792,10 +1094,10 @@ function doPost(e) {
         }
       });
       if (toAppend.length > 0) {
-        const startRow = Math.max(sheet.getLastRow() + 1, 3);
+        const startRow = Math.max(sheet.getLastRow() + 1, startScan + 1);
         formatTextColumnsInSheet_(sheet, startRow, toAppend.length, [9]);
         sheet.getRange(startRow, 1, toAppend.length, PHONE_CALL_HEADERS.length).setValues(toAppend);
-        formatDateColumnsInSheet_(sheet, startRow, toAppend.length, [7, 8, 10, 26, 34]);
+        formatDateColumnsInSheet_(sheet, startRow, toAppend.length, [7, 8, 10, 26, 34, 40]);
       }
       return jsonResponse({
         ok: true,
@@ -823,27 +1125,23 @@ function doPost(e) {
           });
           const sheet = ss.getSheetByName(month);
           if (sheet.getLastRow() > 1) {
-            sheet.getRange(2, 1, sheet.getLastRow() - 1, PRODUCT_HEADERS.length).clearContent();
+            sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.max(sheet.getLastColumn(), PRODUCT_HEADERS.length)).clearContent();
           }
           if (monthRows.length) {
             const matrix = monthRows.map(function(r) {
-              return [
-                r.slNo, r.userName, r.userId, r.userAddress, formatMobileForSheet_(r.mobileNumber), r.plan,
-                r.reasonForLeaving, r.lineCategory,
-                formatPortalDateForSheet_(r.endDate, ss),
-                formatPortalDateForSheet_(r.openingDate, ss),
-                r.onuSerialNo, r.onu, r.fiber, r.tj, r.adapter, r.remarks,
-                r.inputBy, r.openBy, r.taskId || '', r.assignedUserName || r.openBy || ''
-              ];
+              return buildProductRowValues_(r, ss);
             });
             formatTextColumnsInSheet_(sheet, 2, matrix.length, [5]);
             sheet.getRange(2, 1, matrix.length, PRODUCT_HEADERS.length).setValues(matrix);
-            formatDateColumnsInSheet_(sheet, 2, matrix.length, [9, 10]);
+            formatDateColumnsInSheet_(sheet, 2, matrix.length, [9, 10, 23, 27, 28, 33]);
           }
         });
       }
       if (doPhoneCalls) {
         const sheet = ensurePhoneCallSheet(ss);
+        const existingData = sheet.getDataRange().getValues();
+        const startScan = (existingData[1] && String(existingData[1][2] || '').trim().toLowerCase() === 'username') ? 2 : 1;
+        const startWriteRow = startScan + 1;
         const allCalls = body.phoneCalls || [];
         const seenPhoneUsers = {};
         const dedupedCalls = allCalls.filter(function(r) {
@@ -852,72 +1150,60 @@ function doPost(e) {
           seenPhoneUsers[uname] = true;
           return true;
         });
-        if (sheet.getLastRow() > 2) {
-          sheet.getRange(3, 1, sheet.getLastRow() - 2, PHONE_CALL_HEADERS.length).clearContent();
+        if (sheet.getLastRow() >= startWriteRow) {
+          sheet.getRange(startWriteRow, 1, sheet.getLastRow() - startScan, Math.max(sheet.getLastColumn(), PHONE_CALL_HEADERS.length)).clearContent();
         }
         if (dedupedCalls.length) {
           const matrix = dedupedCalls.map(function(r) {
-            return [
-              r.sn, r.custId, r.username, r.name, r.packageName, r.balance,
-              formatPortalDateForSheet_(r.expDate, ss),
-              formatPortalDateForSheet_(r.lastLogout, ss),
-              formatMobileForSheet_(r.mobile),
-              formatPortalDateForSheet_(r.created, ss),
-              r.status, r.flatLevel, r.house, r.road,
-              r.area, r.ip, r.pop, r.group, r.netBill, r.vlanBox, r.nid, r.email,
-              r.discount, r.billCycle, r.remarks,
-              formatPortalDateForSheet_(r.dob, ss),
-              r.usedMonths, r.district,
-              r.thana, r.callBy, r.firstCallRemarks, r.secondCallRemarks, r.reason,
-              formatPortalDateForSheet_(r.lastCalledAt || '', ss),
-              r.doneForTask ? 'Done' : '', r.taskId || ''
-            ];
+            return buildPhoneCallRowValues_(r, ss);
           });
-          formatTextColumnsInSheet_(sheet, 3, matrix.length, [9]);
-          sheet.getRange(3, 1, matrix.length, PHONE_CALL_HEADERS.length).setValues(matrix);
-          formatDateColumnsInSheet_(sheet, 3, matrix.length, [7, 8, 10, 26, 34]);
+          formatTextColumnsInSheet_(sheet, startWriteRow, matrix.length, [9]);
+          sheet.getRange(startWriteRow, 1, matrix.length, PHONE_CALL_HEADERS.length).setValues(matrix);
+          formatDateColumnsInSheet_(sheet, startWriteRow, matrix.length, [7, 8, 10, 26, 34, 40]);
         }
       }
       if (doTasks) {
         const sheet = ensureTaskListSheet(ss);
         const allTasks = body.tasks || [];
         if (sheet.getLastRow() > 1) {
-          sheet.getRange(2, 1, sheet.getLastRow() - 1, TASK_LIST_HEADERS.length).clearContent();
+          sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.max(sheet.getLastColumn(), TASK_LIST_HEADERS.length)).clearContent();
         }
         if (allTasks.length) {
           const matrix = allTasks.map(function(t) {
-            return [
-              t.id, t.sn, t.custId, t.username, t.name, formatMobileForSheet_(t.mobile), t.address, t.packagePlan,
-              t.callStatus, t.callReason, t.callRemarks || '', t.callBy,
-              formatPortalDateForSheet_(t.calledAt, ss),
-              t.status,
-              t.assignedUserName || '', t.targetMonth || '', t.assignedBy || '',
-              formatPortalDateForSheet_(t.assignedAt || '', ss),
-              t.productCollectionId || '', t.callByUserId || '', t.reasonForLeaving || ''
-            ];
+            return buildTaskRowValues_(t, ss);
           });
           formatTextColumnsInSheet_(sheet, 2, matrix.length, [6]);
           sheet.getRange(2, 1, matrix.length, TASK_LIST_HEADERS.length).setValues(matrix);
-          formatDateColumnsInSheet_(sheet, 2, matrix.length, [13, 18]);
+          formatDateColumnsInSheet_(sheet, 2, matrix.length, [13, 18, 23, 25]);
         }
       }
       if (doCallLogs) {
         const sheet = ensureCallLogsSheet(ss);
         const allLogs = body.callLogs || [];
         if (sheet.getLastRow() > 1) {
-          sheet.getRange(2, 1, sheet.getLastRow() - 1, CALL_LOG_HEADERS.length).clearContent();
+          sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.max(sheet.getLastColumn(), CALL_LOG_HEADERS.length)).clearContent();
         }
         if (allLogs.length) {
           const matrix = allLogs.map(function(l) {
             return [
               l.id, formatPortalDateForSheet_(l.calledAt, ss), l.month, l.year, l.callBy, l.username, l.customerName,
-              formatMobileForSheet_(l.mobile), l.status, l.reason, l.firstCallRemarks || '', l.secondCallRemarks || ''
+              formatMobileForSheet_(l.mobile), l.status, l.reason, l.firstCallRemarks || '', l.secondCallRemarks || '',
+              l.callByUserId || ''
             ];
           });
           formatTextColumnsInSheet_(sheet, 2, matrix.length, [8]);
           sheet.getRange(2, 1, matrix.length, CALL_LOG_HEADERS.length).setValues(matrix);
           formatDateColumnsInSheet_(sheet, 2, matrix.length, [2]);
         }
+      }
+      if (body.syncUsersRoles) {
+        const rolesList = Array.isArray(body.roles) ? body.roles : [];
+        const usersList = Array.isArray(body.users) ? body.users : [];
+        syncRolesSheet_(ss, rolesList);
+        syncUsersSheet_(ss, usersList, rolesList);
+      }
+      if (body.syncCategories && body.categories) {
+        syncSettingsSheet_(ss, body.categories);
       }
       return jsonResponse({ ok: true, message: 'Bulk synchronization completed.' });
     }
@@ -932,6 +1218,7 @@ function doPost(e) {
           for (let i = 1; i < rows.length; i++) {
             const r = rows[i];
             if (!r[1] && !r[2]) continue;
+            const reconnectCompletedRaw = String(r[23] || '').trim().toLowerCase();
             products.push({
               id: 'gas-' + month + '-' + i,
               month: month,
@@ -953,8 +1240,22 @@ function doPost(e) {
               remarks: String(r[15] || ''),
               inputBy: String(r[16] || ''),
               openBy: String(r[17] || ''),
-              taskId: String(r[18] || ''),
-              assignedUserName: String(r[19] || r[17] || ''),
+              taskId: String(r[18] || '') || undefined,
+              assignedUserName: String(r[19] || r[17] || '') || undefined,
+              assignedUserId: String(r[20] || '') || undefined,
+              fromTaskAutoFilled: Boolean(r[18]) || undefined,
+              reconnectMonth: String(r[21] || '') || undefined,
+              reconnectCallDate: formatPortalDateForSheet_(r[22], ss) || undefined,
+              reconnectCallCompleted: reconnectCompletedRaw === 'completed' || reconnectCompletedRaw === 'true',
+              pendingCallBy: String(r[24] || '') || undefined,
+              pendingCallRemarks: String(r[25] || '') || undefined,
+              pendingLastCalledAt: formatPortalDateForSheet_(r[26], ss) || undefined,
+              pendingFollowUpDate: formatPortalDateForSheet_(r[27], ss) || undefined,
+              custId: String(r[28] || '') || undefined,
+              assignedBy: String(r[29] || '') || undefined,
+              assignedAt: formatPortalDateForSheet_(r[30], ss) || undefined,
+              taskAlertPending: String(r[31] || '').trim().toLowerCase() === 'pending',
+              productRecoveryDate: formatPortalDateForSheet_(r[32], ss) || undefined,
               updatedAt: new Date().toISOString()
             });
           }
@@ -962,17 +1263,30 @@ function doPost(e) {
       }
 
       const phoneCalls = [];
+      const callLogs = [];
       if (target === 'phone_call' || target === 'unified') {
         const phoneSheet = ensurePhoneCallSheet(ss);
         const phoneRows = phoneSheet.getDataRange().getValues();
         const seen = {};
         // Detect Row 2 vs Row 1 header automatically
-        const phoneStartRow = (phoneRows[1] && String(phoneRows[1][2] || '').toLowerCase() === 'username') ? 2 : 1;
+        const phoneStartRow = (phoneRows[1] && String(phoneRows[1][2] || '').trim().toLowerCase() === 'username') ? 2 : 1;
         for (let i = phoneStartRow; i < phoneRows.length; i++) {
           const r = phoneRows[i];
           const uname = String(r[2] || '').trim();
           if (!uname || seen[uname.toLowerCase()]) continue;
           seen[uname.toLowerCase()] = true;
+          const isDone = String(r[34] || '').trim().toLowerCase() === 'done';
+          const isMarkedActive =
+            String(r[37] || '').trim().toLowerCase() === 'active' ||
+            String(r[37] || '').trim().toLowerCase() === 'yes';
+          const archivedRaw = String(r[36] || '').trim().toLowerCase();
+          const isArchived =
+            archivedRaw === 'archived' ||
+            archivedRaw === 'yes' ||
+            isDone ||
+            isMarkedActive;
+          const needsRecallRaw = String(r[38] || '').trim().toLowerCase();
+          const followUpResolvedRaw = String(r[40] || '').trim().toLowerCase();
           phoneCalls.push({
             id: 'gas-call-' + i,
             sn: Number(r[0]) || i,
@@ -1010,8 +1324,39 @@ function doPost(e) {
             secondCallRemarks: String(r[31] || ''),
             reason: String(r[32] || ''),
             lastCalledAt: formatPortalDateForSheet_(r[33], ss),
-            doneForTask: String(r[34] || '').toLowerCase() === 'done',
-            taskId: String(r[35] || '')
+            doneForTask: isDone,
+            taskId: String(r[35] || ''),
+            archivedFromQueue: isArchived,
+            markedActiveOutside: isMarkedActive,
+            needsRecall: needsRecallRaw === 'yes' || needsRecallRaw === 'true',
+            followUpDate: formatPortalDateForSheet_(r[39], ss) || undefined,
+            followUpResolved: followUpResolvedRaw === 'yes' || followUpResolvedRaw === 'true',
+            callByUserId: String(r[41] || '') || undefined
+          });
+        }
+
+        const logSheet = ensureCallLogsSheet(ss);
+        const logRows = logSheet.getDataRange().getValues();
+        for (let i = 1; i < logRows.length; i++) {
+          const l = logRows[i];
+          const lid = String(l[0] || '').trim();
+          const uname = String(l[5] || '').trim();
+          if (!lid && !uname) continue;
+          callLogs.push({
+            id: lid || ('gas-clog-' + i),
+            phoneCallId: '',
+            calledAt: formatPortalDateForSheet_(l[1], ss),
+            month: String(l[2] || '') || 'Jan',
+            year: Number(l[3]) || new Date().getFullYear(),
+            callBy: String(l[4] || ''),
+            username: uname,
+            customerName: String(l[6] || ''),
+            mobile: formatMobileForSheet_(l[7]),
+            status: String(l[8]) === 'Lock' ? 'Lock' : 'Expired',
+            reason: String(l[9] || ''),
+            firstCallRemarks: String(l[10] || ''),
+            secondCallRemarks: String(l[11] || ''),
+            callByUserId: String(l[12] || '') || undefined
           });
         }
       }
@@ -1046,14 +1391,109 @@ function doPost(e) {
             assignedBy: String(t[16] || ''),
             assignedAt: formatPortalDateForSheet_(t[17], ss),
             productCollectionId: String(t[18] || ''),
-            reasonForLeaving: String(t[20] || '') || undefined
+            reasonForLeaving: String(t[20] || '') || undefined,
+            reconnectMonth: String(t[21] || '') || undefined,
+            reconnectCallDate: formatPortalDateForSheet_(t[22], ss) || undefined,
+            assignedUserId: String(t[23] || '') || undefined,
+            productRecoveryDate: formatPortalDateForSheet_(t[24], ss) || undefined,
+            isManualTask: String(t[25] || '').trim().toLowerCase() === 'yes' || undefined
           });
+        }
+      }
+
+      const roles = [];
+      const users = [];
+      let categories = undefined;
+      if (target === 'unified') {
+        const roleSheet = ensureRolesSheet(ss);
+        const roleRows = roleSheet.getDataRange().getValues();
+        for (let i = 1; i < roleRows.length; i++) {
+          const r = roleRows[i];
+          const rid = String(r[0] || '').trim();
+          const rname = String(r[1] || '').trim();
+          if (!rid || !rname) continue;
+          const perms = String(r[3] || '')
+            .split(',')
+            .map(function(p) { return p.trim(); })
+            .filter(Boolean);
+          roles.push({
+            id: rid,
+            name: rname,
+            description: String(r[2] || ''),
+            permissions: perms
+          });
+        }
+
+        const userSheet = ensureUsersSheet(ss);
+        const userRows = userSheet.getDataRange().getValues();
+        for (let i = 1; i < userRows.length; i++) {
+          const u = userRows[i];
+          const uid = String(u[0] || '').trim();
+          const uname = String(u[1] || '').trim();
+          if (!uid || !uname) continue;
+          const rawCustom = String(u[7] || '').trim();
+          const obj = {
+            id: uid,
+            name: uname,
+            email: String(u[2] || '').trim(),
+            department: String(u[3] || '').trim() || 'Operations',
+            roleId: String(u[4] || '').trim(),
+            active: String(u[6] || '').trim().toLowerCase() !== 'disabled'
+          };
+          if (rawCustom === '__NONE__') {
+            obj.customPermissions = [];
+          } else if (rawCustom) {
+            obj.customPermissions = rawCustom
+              .split(',')
+              .map(function(p) { return p.trim(); })
+              .filter(Boolean);
+          }
+          const rawPwHash = String(u[8] || '').trim();
+          if (rawPwHash) {
+            obj.passwordHash = rawPwHash;
+          }
+          users.push(obj);
+        }
+
+        const settingsSheet = ensureSettingsSheet(ss);
+        const settingsRows = settingsSheet.getDataRange().getValues();
+        if (settingsRows.length > 1) {
+          const catMap = {};
+          for (let i = 1; i < settingsRows.length; i++) {
+            const sRow = settingsRows[i];
+            const sKey = String(sRow[0] || '').trim();
+            if (!sKey) continue;
+            if (sKey === 'callReasonRules') {
+              try {
+                const parsedRules = JSON.parse(String(sRow[2] || '{}'));
+                if (parsedRules && typeof parsedRules === 'object') {
+                  catMap.callReasonRules = parsedRules;
+                }
+              } catch (err) {}
+            } else {
+              const list = parseSettingList_(sRow[2]);
+              if (list.length > 0) {
+                catMap[sKey] = list;
+              }
+            }
+          }
+          if (Object.keys(catMap).length > 0) {
+            categories = catMap;
+          }
         }
       }
 
       return jsonResponse({
         ok: true,
-        data: { products: products, phoneCalls: phoneCalls, tasks: tasks }
+        data: {
+          products: products,
+          phoneCalls: phoneCalls,
+          tasks: tasks,
+          callLogs: callLogs,
+          users: users,
+          roles: roles,
+          categories: categories
+        }
       });
     }
 

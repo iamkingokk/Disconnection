@@ -5,6 +5,7 @@ import {
   KeyRound,
   Lock,
   Pencil,
+  RefreshCw,
   Shield,
   SlidersHorizontal,
   Trash2,
@@ -18,13 +19,19 @@ import {
   MonthKey,
   MonthLockMode,
   MonthLockSetting,
+  PAGE_PERMISSION_MATRIX,
   PermissionKey,
   ReasonDoneRule,
   RoleDefinition,
   SystemCategories,
   UserAccount,
 } from '../types/portal';
-import { getReasonDoneRule, isMonthSheetLocked } from '../utils/portalLogic';
+import {
+  getAccessibleNavTabs,
+  getReasonDoneRule,
+  isMonthSheetLocked,
+} from '../utils/portalLogic';
+import { hashStaffPassword } from '../services/authApi';
 import { WebPushPermissionState } from '../utils/webPush';
 
 export type SettingsTab =
@@ -46,7 +53,6 @@ interface SettingsViewProps {
   users: UserAccount[];
   activeUser: UserAccount;
   onUpdateUsers: (next: UserAccount[]) => void;
-  onSwitchUser: (userId: string) => void;
   monthLocks: Record<MonthKey, MonthLockSetting>;
   onUpdateMonthLocks: (next: Record<MonthKey, MonthLockSetting>) => void;
   webPushEnabled: boolean;
@@ -54,9 +60,13 @@ interface SettingsViewProps {
   onEnableWebPush: () => Promise<void>;
   onToggleWebPush: (enabled: boolean) => void;
   onTestWebPush: () => void;
+  canViewSettings?: boolean;
   canManageCategories: boolean;
   canManageRoles: boolean;
   canManageMonthLocks: boolean;
+  canSyncCategories?: boolean;
+  isSyncingCategories?: boolean;
+  onSyncCategories?: () => void;
 }
 
 const CATEGORY_SECTIONS: {
@@ -112,7 +122,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   users,
   activeUser,
   onUpdateUsers,
-  onSwitchUser,
   monthLocks,
   onUpdateMonthLocks,
   webPushEnabled,
@@ -120,9 +129,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onEnableWebPush,
   onToggleWebPush,
   onTestWebPush,
+  canViewSettings = false,
   canManageCategories,
   canManageRoles,
   canManageMonthLocks,
+  canSyncCategories = false,
+  isSyncingCategories = false,
+  onSyncCategories,
 }) => {
   const [subTab, setSubTab] = useState<SettingsTab>(initialSubTab ?? 'categories');
   const [categoryInputs, setCategoryInputs] = useState<Record<string, string>>({});
@@ -144,12 +157,114 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     active: boolean;
   } | null>(null);
   const [permModalUserId, setPermModalUserId] = useState<string | null>(null);
+  const [selectedRoleId, setSelectedRoleId] = useState<string>(
+    roles[0]?.id ?? 'role-super-admin'
+  );
+
+  const [profileName, setProfileName] = useState(activeUser.name);
+  const [profileEmail, setProfileEmail] = useState(activeUser.email);
+  const [profileNewPassword, setProfileNewPassword] = useState('');
+  const [profileConfirmPassword, setProfileConfirmPassword] = useState('');
+  const [profileError, setProfileError] = useState('');
+  const [profileSuccess, setProfileSuccess] = useState('');
+
+  const [profileBusy, setProfileBusy] = useState(false);
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setProfileError('');
+    setProfileSuccess('');
+
+    if (!profileName.trim()) {
+      setProfileError('Name cannot be empty.');
+      return;
+    }
+    if (!profileEmail.trim()) {
+      setProfileError('Username / Email cannot be empty.');
+      return;
+    }
+
+    let nextPasswordHash = activeUser.passwordHash;
+    if (profileNewPassword.trim()) {
+      if (profileNewPassword.trim() !== profileConfirmPassword.trim()) {
+        setProfileError('New password and confirmation do not match.');
+        return;
+      }
+      if (profileNewPassword.trim().length < 4) {
+        setProfileError('Password must be at least 4 characters.');
+        return;
+      }
+      setProfileBusy(true);
+      const hashed = await hashStaffPassword(profileNewPassword.trim());
+      setProfileBusy(false);
+      if (hashed.ok && hashed.passwordHash) {
+        nextPasswordHash = hashed.passwordHash;
+      } else {
+        setProfileError(hashed.error || 'Failed to hash password.');
+        return;
+      }
+    }
+
+    const updatedUsers = users.map((u) =>
+      u.id === activeUser.id
+        ? {
+            ...u,
+            name: profileName.trim(),
+            email: profileEmail.trim(),
+            passwordHash: nextPasswordHash,
+          }
+        : u
+    );
+
+    onUpdateUsers(updatedUsers);
+    setProfileNewPassword('');
+    setProfileConfirmPassword('');
+    setProfileSuccess('Profile and login credentials updated successfully!');
+  };
 
   useEffect(() => {
-    if (initialSubTab) {
-      setSubTab(initialSubTab);
+    if (!roles.some((r) => r.id === selectedRoleId) && roles[0]) {
+      setSelectedRoleId(roles[0].id);
     }
-  }, [initialSubTab]);
+  }, [roles, selectedRoleId]);
+
+  const allowedSettingsTabs: {
+    id: SettingsTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }[] = [
+    ...(canViewSettings || canManageCategories
+      ? [{ id: 'categories' as const, label: 'Dropdown Categories', icon: SlidersHorizontal }]
+      : []),
+    ...(canManageRoles
+      ? [{ id: 'roles' as const, label: 'User Control & Permissions', icon: Shield }]
+      : []),
+    ...(canManageMonthLocks
+      ? [{ id: 'month_locks' as const, label: 'Month Locks & Push', icon: Lock }]
+      : []),
+  ];
+
+  useEffect(() => {
+    if (
+      initialSubTab &&
+      allowedSettingsTabs.some((t) => t.id === initialSubTab)
+    ) {
+      setSubTab(initialSubTab);
+      return;
+    }
+    if (
+      allowedSettingsTabs.length > 0 &&
+      !allowedSettingsTabs.some((t) => t.id === subTab)
+    ) {
+      setSubTab(allowedSettingsTabs[0].id);
+    }
+  }, [
+    initialSubTab,
+    canViewSettings,
+    canManageCategories,
+    canManageRoles,
+    canManageMonthLocks,
+  ]);
 
   // Role creation state
   const [newRoleName, setNewRoleName] = useState('');
@@ -160,6 +275,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserDept, setNewUserDept] = useState('');
   const [newUserRoleId, setNewUserRoleId] = useState(roles[0]?.id ?? '');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [addingUserBusy, setAddingUserBusy] = useState(false);
 
   const handleAddCategoryOption = (key: ArrayCategoryKey) => {
     const val = (categoryInputs[key] ?? '').trim();
@@ -342,6 +459,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     );
   };
 
+  const handleToggleRoleGroupPermissions = (
+    roleId: string,
+    groupKeys: PermissionKey[],
+    grantAll: boolean
+  ) => {
+    onUpdateRoles(
+      roles.map((r) => {
+        if (r.id !== roleId) return r;
+        if (grantAll) {
+          const merged = Array.from(new Set([...r.permissions, ...groupKeys]));
+          return { ...r, permissions: merged };
+        }
+        const removeSet = new Set(groupKeys);
+        return {
+          ...r,
+          permissions: r.permissions.filter((p) => !removeSet.has(p)),
+        };
+      })
+    );
+  };
+
+  const handleUpdateRoleMeta = (
+    roleId: string,
+    patch: { name?: string; description?: string }
+  ) => {
+    onUpdateRoles(
+      roles.map((r) => (r.id === roleId ? { ...r, ...patch } : r))
+    );
+  };
+
+  const handleDeleteRole = (roleId: string) => {
+    if (roleId === 'role-super-admin' || roles.length <= 1) return;
+    const fallbackRole =
+      roles.find((r) => r.id !== roleId && r.id !== 'role-super-admin') ??
+      roles.find((r) => r.id !== roleId);
+    if (fallbackRole) {
+      onUpdateUsers(
+        users.map((u) =>
+          u.roleId === roleId ? { ...u, roleId: fallbackRole.id } : u
+        )
+      );
+    }
+    onUpdateRoles(roles.filter((r) => r.id !== roleId));
+  };
+
   const handleAddRole = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newRoleName.trim()) return;
@@ -352,13 +514,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       permissions: ['view_dashboard'],
     };
     onUpdateRoles([...roles, role]);
+    setSelectedRoleId(role.id);
     setNewRoleName('');
     setNewRoleDesc('');
   };
 
-  const handleAddUser = (e: React.FormEvent) => {
+  const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newUserName.trim() || !newUserEmail.trim()) return;
+    let passwordHash: string | undefined;
+    if (newUserPassword.trim().length >= 6) {
+      setAddingUserBusy(true);
+      const hashed = await hashStaffPassword(newUserPassword);
+      setAddingUserBusy(false);
+      if (hashed.ok && hashed.passwordHash) {
+        passwordHash = hashed.passwordHash;
+      }
+    }
     const user: UserAccount = {
       id: `usr-${Date.now()}`,
       name: newUserName.trim(),
@@ -366,11 +538,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       roleId: newUserRoleId || roles[0]?.id || '',
       department: newUserDept.trim() || 'Operations',
       active: true,
+      ...(passwordHash ? { passwordHash } : {}),
     };
     onUpdateUsers([...users, user]);
     setNewUserName('');
     setNewUserEmail('');
     setNewUserDept('');
+    setNewUserPassword('');
+  };
+
+  const handleResetUserPassword = (userId: string) => {
+    onUpdateUsers(
+      users.map((u) =>
+        u.id === userId ? { ...u, passwordHash: undefined } : u
+      )
+    );
   };
 
   return (
@@ -386,19 +568,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </p>
         </div>
 
-        {/* Sub-tab Segmented Bar */}
+        {/* Sub-tab Segmented Bar (Filtered by Role Permissions) */}
         <div
           role="tablist"
           aria-label="Settings sections"
           className="inline-flex items-center p-1 rounded-2xl glass-panel self-start xl:shrink-0 max-w-full overflow-x-auto portal-scroll"
         >
-          {(
-            [
-              { id: 'categories', label: 'Dropdown Categories', icon: SlidersHorizontal },
-              { id: 'roles', label: 'User Control & Permissions', icon: Shield },
-              { id: 'month_locks', label: 'Month Locks & Push', icon: Lock },
-            ] as const
-          ).map((t) => {
+          {allowedSettingsTabs.map((t) => {
             const Icon = t.icon;
             const active = subTab === t.id;
             return (
@@ -422,6 +598,104 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </div>
 
+      {/* My Account & Login Credentials (Username & Password) */}
+      <section className="glass-panel rounded-2xl p-5 sm:p-6 border border-blue-200/80 bg-blue-50/40">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+          <div>
+            <h2 className="font-display text-base font-bold text-slate-900 flex items-center gap-2">
+              <UserCheck className="w-5 h-5 text-[#0071e3]" />
+              My Account &amp; Login Credentials (Username &amp; Password)
+            </h2>
+            <p className="text-xs text-slate-600 mt-0.5">
+              Update your personal display name, login username/email, or change your account password.
+            </p>
+          </div>
+          <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#0071e3]/10 text-[#0071e3]">
+            {roles.find((r) => r.id === activeUser.roleId)?.name ?? 'Staff'}
+          </span>
+        </div>
+
+        {profileError && (
+          <div role="alert" className="mb-4 px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-medium text-rose-700">
+            {profileError}
+          </div>
+        )}
+
+        {profileSuccess && (
+          <div role="alert" className="mb-4 px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-700 flex items-center gap-2">
+            <Check className="w-4 h-4" />
+            {profileSuccess}
+          </div>
+        )}
+
+        <form onSubmit={handleSaveProfile} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Your Full Name *
+              </label>
+              <input
+                type="text"
+                required
+                value={profileName}
+                onChange={(e) => setProfileName(e.target.value)}
+                className="glass-input w-full px-3 py-2 text-xs rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Username / Email *
+              </label>
+              <input
+                type="text"
+                required
+                value={profileEmail}
+                onChange={(e) => setProfileEmail(e.target.value)}
+                className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                New Password (Leave blank to keep current)
+              </label>
+              <input
+                type="password"
+                value={profileNewPassword}
+                onChange={(e) => setProfileNewPassword(e.target.value)}
+                placeholder="••••••••"
+                className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Confirm New Password
+              </label>
+              <input
+                type="password"
+                value={profileConfirmPassword}
+                onChange={(e) => setProfileConfirmPassword(e.target.value)}
+                placeholder="••••••••"
+                className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              disabled={profileBusy}
+              className="px-5 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl shadow-sm cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-60"
+            >
+              <Check className="w-4 h-4" />
+              {profileBusy ? 'Saving...' : 'Update My Credentials'}
+            </button>
+          </div>
+        </form>
+      </section>
+
       {/* TAB 1: DROPDOWN CATEGORIES */}
       {subTab === 'categories' && (
         <div className="space-y-4">
@@ -430,6 +704,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               Your active role ({roles.find((r) => r.id === activeUser.roleId)?.name}) has view-only access to dropdown categories. Switch to Super Admin or Operations Manager to edit.
             </div>
           )}
+
+          <div className="glass-panel rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-slate-900">
+                Google Sheet &ldquo;Settings&rdquo; Tab Sync
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Plans / Packages, Reasons for Leaving, Line Categories, Open By Technicians, Phone Call Reasons, Equipment Statuses, and Reason Rules sync with your Google Sheet &ldquo;Settings&rdquo; tab.
+              </p>
+            </div>
+            {canManageCategories && canSyncCategories && onSyncCategories && (
+              <button
+                type="button"
+                disabled={isSyncingCategories}
+                onClick={onSyncCategories}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-center cursor-pointer disabled:opacity-55"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isSyncingCategories ? 'animate-spin' : ''}`}
+                />
+                {isSyncingCategories ? 'Syncing...' : 'Sync Options to Google Sheet'}
+              </button>
+            )}
+          </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             {CATEGORY_SECTIONS.map((section) => {
@@ -667,25 +965,458 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="space-y-6">
           {!canManageRoles && (
             <div className="glass-panel rounded-2xl px-4 py-3 text-xs text-amber-800 bg-amber-50/70">
-              Your active role has read-only access to Role &amp; User management. Switch to Super Admin in the left sidebar account menu to modify permissions.
+              Your active role has read-only access to Role &amp; User management. Sign in as Super Admin to modify permissions.
             </div>
           )}
 
-          {/* User Control — Staff Accounts, Edit, Delete & Per-User Permissions */}
+          {/* Role-Wise Permissions Inspector & Editor */}
+          {(() => {
+            const activeEditedRole =
+              roles.find((r) => r.id === selectedRoleId) ?? roles[0];
+            const groupedPermissions = ALL_PERMISSIONS.reduce<
+              Record<string, typeof ALL_PERMISSIONS>
+            >((acc, perm) => {
+              if (!acc[perm.group]) acc[perm.group] = [];
+              acc[perm.group].push(perm);
+              return acc;
+            }, {});
+            const rolePreviewTabs = activeEditedRole
+              ? getAccessibleNavTabs(
+                  {
+                    id: 'preview',
+                    name: 'Preview',
+                    email: 'preview@fiberflow.net',
+                    roleId: activeEditedRole.id,
+                    department: 'Operations',
+                    active: true,
+                  },
+                  roles
+                )
+              : [];
+
+            return (
+              <section className="glass-panel rounded-2xl p-5 sm:p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-slate-900 flex items-center gap-2">
+                      <Shield className="w-4 h-4 text-[#0071e3]" />
+                      Role-Wise Permissions
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Select any role below to inspect and toggle module-wise access and unlocked navigation pages.
+                    </p>
+                  </div>
+                  {activeEditedRole && (
+                    <span className="text-[11px] font-mono font-semibold text-[#0071e3] bg-blue-50/90 border border-blue-200/80 px-3 py-1 rounded-xl self-start sm:self-auto">
+                      {activeEditedRole.permissions.length} / {ALL_PERMISSIONS.length} permissions enabled
+                    </span>
+                  )}
+                </div>
+
+                {/* Role Selector Cards */}
+                <div
+                  role="tablist"
+                  aria-label="Select role to configure permissions"
+                  className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5"
+                >
+                  {roles.map((role) => {
+                    const selected = role.id === activeEditedRole?.id;
+                    const memberCount = users.filter(
+                      (u) => u.roleId === role.id
+                    ).length;
+                    return (
+                      <button
+                        key={role.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        onClick={() => setSelectedRoleId(role.id)}
+                        className={`text-left p-3.5 rounded-2xl border transition-all cursor-pointer ${
+                          selected
+                            ? 'bg-[#0071e3] text-white border-[#0071e3] shadow-sm'
+                            : 'bg-white/80 text-slate-800 border-slate-200/80 hover:border-blue-300 hover:bg-blue-50/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-display text-xs font-bold truncate">
+                            {role.name}
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono px-1.5 py-0.5 rounded-md ${
+                              selected
+                                ? 'bg-white/20 text-white'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {memberCount} user{memberCount === 1 ? '' : 's'}
+                          </span>
+                        </div>
+                        <p
+                          className={`text-[11px] mt-1 line-clamp-1 ${
+                            selected ? 'text-blue-100' : 'text-slate-500'
+                          }`}
+                        >
+                          {role.permissions.length} permissions active
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activeEditedRole && (
+                  <div className="rounded-2xl bg-white/75 border border-blue-100/90 p-4 sm:p-5 space-y-4">
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+                      <div className="lg:col-span-4">
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Role Name
+                        </label>
+                        <input
+                          type="text"
+                          disabled={!canManageRoles || activeEditedRole.id === 'role-super-admin'}
+                          value={activeEditedRole.name}
+                          onChange={(e) =>
+                            handleUpdateRoleMeta(activeEditedRole.id, {
+                              name: e.target.value,
+                            })
+                          }
+                          className="glass-input w-full px-3 py-1.5 text-xs font-semibold rounded-xl disabled:opacity-65"
+                        />
+                      </div>
+                      <div className="lg:col-span-6">
+                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Role Description
+                        </label>
+                        <input
+                          type="text"
+                          disabled={!canManageRoles}
+                          value={activeEditedRole.description}
+                          onChange={(e) =>
+                            handleUpdateRoleMeta(activeEditedRole.id, {
+                              description: e.target.value,
+                            })
+                          }
+                          className="glass-input w-full px-3 py-1.5 text-xs rounded-xl disabled:opacity-65"
+                        />
+                      </div>
+                      <div className="lg:col-span-2 flex justify-end">
+                        {canManageRoles &&
+                          activeEditedRole.id !== 'role-super-admin' &&
+                          roles.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteRole(activeEditedRole.id)}
+                              className="px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Delete Role
+                            </button>
+                          )}
+                      </div>
+                    </div>
+
+                    {/* Navbar Pages Unlocked Preview */}
+                    <div className="rounded-xl bg-blue-50/60 border border-blue-100 px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="font-semibold text-slate-700">
+                        Visible Navbar Pages ({rolePreviewTabs.length}):
+                      </span>
+                      {rolePreviewTabs.length === 0 ? (
+                        <span className="text-rose-600 font-medium">No pages accessible</span>
+                      ) : (
+                        <span className="font-medium text-[#0071e3]">
+                          {rolePreviewTabs
+                            .map((t) => t.replace(/_/g, ' '))
+                            .map((s) => s.replace(/\b\w/g, (c) => c.toUpperCase()))
+                            .join(' · ')}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Page-Wise View / Add / Edit Permission Matrix */}
+                    <div className="rounded-2xl border border-slate-200/80 bg-white/95 overflow-hidden">
+                      <div className="px-4 py-3 border-b border-slate-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50/60">
+                        <div>
+                          <h3 className="text-xs font-bold text-slate-900">
+                            Page-Wise Permissions (View / Add / Edit)
+                          </h3>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            Set individual View, Add, and Edit permissions per page. Product Collection row deletion is permanently disabled for every role.
+                          </p>
+                        </div>
+                        {canManageRoles &&
+                          activeEditedRole.id !== 'role-super-admin' && (
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleToggleRoleGroupPermissions(
+                                    activeEditedRole.id,
+                                    PAGE_PERMISSION_MATRIX.map((r) => r.viewKey).filter(
+                                      (k): k is PermissionKey => Boolean(k)
+                                    ),
+                                    true
+                                  )
+                                }
+                                className="px-2.5 py-1 text-[11px] font-semibold text-[#0071e3] bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer"
+                              >
+                                Grant All View
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleToggleRoleGroupPermissions(
+                                    activeEditedRole.id,
+                                    ALL_PERMISSIONS.map((p) => p.key),
+                                    false
+                                  )
+                                }
+                                className="px-2.5 py-1 text-[11px] font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                              >
+                                Clear All
+                              </button>
+                            </div>
+                          )}
+                      </div>
+
+                      <div className="overflow-x-auto portal-scroll">
+                        <table className="w-full text-left border-collapse min-w-[700px]">
+                          <thead>
+                            <tr className="border-b border-slate-200/70 text-[11px] font-semibold text-slate-500 bg-white">
+                              <th className="py-2.5 px-3.5">Page / Module</th>
+                              <th className="py-2.5 px-3 text-center w-20">View</th>
+                              <th className="py-2.5 px-3 text-center w-20">Add</th>
+                              <th className="py-2.5 px-3 text-center w-20">Edit</th>
+                              <th className="py-2.5 px-3 text-center w-24">Delete</th>
+                              <th className="py-2.5 px-3.5">Extra Controls</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/50 text-xs">
+                            {PAGE_PERMISSION_MATRIX.map((row) => {
+                              const rolePerms = activeEditedRole.permissions;
+                              const isLockedSuperAdmin =
+                                !canManageRoles ||
+                                activeEditedRole.id === 'role-super-admin';
+
+                              const renderToggleCell = (
+                                permKey: PermissionKey | undefined,
+                                actionLabel: string
+                              ) => {
+                                if (!permKey) {
+                                  return (
+                                    <span className="text-slate-300 select-none">—</span>
+                                  );
+                                }
+                                const checked = rolePerms.includes(permKey);
+                                return (
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={isLockedSuperAdmin}
+                                    onChange={() =>
+                                      handleTogglePermission(activeEditedRole.id, permKey)
+                                    }
+                                    aria-label={`${row.pageLabel} ${actionLabel} (${activeEditedRole.name})`}
+                                    className="h-4 w-4 rounded accent-[#0071e3] cursor-pointer disabled:cursor-not-allowed"
+                                  />
+                                );
+                              };
+
+                              return (
+                                <tr key={row.pageId} className="hover:bg-blue-50/35">
+                                  <td className="py-2.5 px-3.5">
+                                    <p className="font-semibold text-slate-900">
+                                      {row.pageLabel}
+                                    </p>
+                                    {row.note && (
+                                      <p className="text-[10px] text-rose-600 font-medium mt-0.5">
+                                        {row.note}
+                                      </p>
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-center">
+                                    {renderToggleCell(row.viewKey, 'View')}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-center">
+                                    {renderToggleCell(row.addKey, 'Add')}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-center">
+                                    {renderToggleCell(row.editKey, 'Edit')}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-center">
+                                    {row.pageId === 'product_collection' ? (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200/80">
+                                        <Lock className="w-2.5 h-2.5" />
+                                        Disabled
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-300 select-none">—</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 px-3.5">
+                                    {row.extraKeys && row.extraKeys.length > 0 ? (
+                                      <div className="flex flex-wrap items-center gap-3">
+                                        {row.extraKeys.map((extra) => {
+                                          const checked = rolePerms.includes(extra.key);
+                                          return (
+                                            <label
+                                              key={extra.key}
+                                              className={`inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700 ${
+                                                isLockedSuperAdmin
+                                                  ? 'opacity-75'
+                                                  : 'cursor-pointer'
+                                              }`}
+                                            >
+                                              <input
+                                                type="checkbox"
+                                                checked={checked}
+                                                disabled={isLockedSuperAdmin}
+                                                onChange={() =>
+                                                  handleTogglePermission(
+                                                    activeEditedRole.id,
+                                                    extra.key
+                                                  )
+                                                }
+                                                aria-label={`${row.pageLabel} ${extra.label} (${activeEditedRole.name})`}
+                                                className="h-3.5 w-3.5 rounded accent-[#0071e3] cursor-pointer disabled:cursor-not-allowed"
+                                              />
+                                              <span>{extra.label}</span>
+                                            </label>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : (
+                                      <span className="text-slate-300 text-[11px]">—</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Detailed Module-Grouped Permissions Grid */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      {Object.entries(groupedPermissions).map(([groupName, groupPerms]) => {
+                        const groupKeys = groupPerms.map((p) => p.key);
+                        const allEnabled = groupKeys.every((k) =>
+                          activeEditedRole.permissions.includes(k)
+                        );
+                        return (
+                          <div
+                            key={groupName}
+                            className="rounded-2xl border border-slate-200/80 bg-white/90 p-3.5 space-y-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200/60">
+                              <span className="text-xs font-bold text-slate-800">
+                                {groupName}
+                              </span>
+                              {canManageRoles &&
+                                activeEditedRole.id !== 'role-super-admin' && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleToggleRoleGroupPermissions(
+                                        activeEditedRole.id,
+                                        groupKeys,
+                                        !allEnabled
+                                      )
+                                    }
+                                    className="text-[11px] font-semibold text-[#0071e3] hover:underline cursor-pointer"
+                                  >
+                                    {allEnabled ? 'Clear Group' : 'Enable All'}
+                                  </button>
+                                )}
+                            </div>
+                            <div className="space-y-2">
+                              {groupPerms.map((perm) => {
+                                const checked = activeEditedRole.permissions.includes(
+                                  perm.key
+                                );
+                                const disabled =
+                                  !canManageRoles ||
+                                  activeEditedRole.id === 'role-super-admin';
+                                return (
+                                  <label
+                                    key={perm.key}
+                                    className={`flex items-center justify-between gap-3 text-xs ${
+                                      disabled ? 'opacity-75' : 'cursor-pointer'
+                                    }`}
+                                  >
+                                    <span className="text-slate-700 leading-snug">
+                                      {perm.label}
+                                    </span>
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      disabled={disabled}
+                                      onChange={() =>
+                                        handleTogglePermission(
+                                          activeEditedRole.id,
+                                          perm.key
+                                        )
+                                      }
+                                      aria-label={`${perm.label} (${activeEditedRole.name})`}
+                                      className="h-4 w-4 rounded accent-[#0071e3] cursor-pointer disabled:cursor-not-allowed shrink-0"
+                                    />
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {canManageRoles && (
+                  <form
+                    onSubmit={handleAddRole}
+                    className="pt-2 border-t border-slate-200/60 flex flex-col sm:flex-row gap-2.5"
+                  >
+                    <input
+                      type="text"
+                      required
+                      value={newRoleName}
+                      onChange={(e) => setNewRoleName(e.target.value)}
+                      placeholder="New role name (e.g. Billing Auditor)"
+                      className="glass-input flex-1 px-3 py-2 text-xs rounded-xl"
+                    />
+                    <input
+                      type="text"
+                      value={newRoleDesc}
+                      onChange={(e) => setNewRoleDesc(e.target.value)}
+                      placeholder="Short description"
+                      className="glass-input flex-1 px-3 py-2 text-xs rounded-xl"
+                    />
+                    <button
+                      type="submit"
+                      className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl whitespace-nowrap cursor-pointer"
+                    >
+                      Create New Role
+                    </button>
+                  </form>
+                )}
+              </section>
+            );
+          })()}
+
+          {/* User Control — Staff Accounts, Credentials & Per-User Overrides */}
           <section className="glass-panel rounded-2xl p-5 sm:p-6">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
               <div>
                 <h2 className="font-display text-base font-bold text-slate-900">
-                  User Control &amp; Active Operator
+                  User Control &amp; Login Accounts
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Add, edit, activate/deactivate staff accounts, assign roles, or customize per-user permissions
+                  Add, edit, activate/deactivate staff accounts, assign roles, reset passwords, or set custom per-user overrides
                 </p>
               </div>
             </div>
 
             <div className="overflow-x-auto portal-scroll">
-              <table className="w-full text-left border-collapse min-w-[820px]">
+              <table className="w-full text-left border-collapse min-w-[880px]">
                 <thead>
                   <tr className="border-b border-slate-200/70 text-[11px] font-semibold text-slate-500">
                     <th className="py-2.5 px-3">Name</th>
@@ -693,6 +1424,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <th className="py-2.5 px-3">Department</th>
                     <th className="py-2.5 px-3">Assigned Role</th>
                     <th className="py-2.5 px-3">Permissions</th>
+                    <th className="py-2.5 px-3">Password</th>
                     <th className="py-2.5 px-3">Status</th>
                     <th className="py-2.5 px-3 text-right">Actions</th>
                   </tr>
@@ -810,6 +1542,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             {hasCustom ? `Custom (${effPermCount})` : `Role (${effPermCount})`}
                           </button>
                         </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          {user.passwordHash ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <span className="text-[11px] font-semibold text-emerald-700">
+                                Configured
+                              </span>
+                              {canManageRoles && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleResetUserPassword(user.id)}
+                                  title="Clear password so user creates a new password on next sign-in"
+                                  className="text-[10px] font-semibold text-slate-500 hover:text-rose-600 underline cursor-pointer"
+                                >
+                                  Reset
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-[11px] font-medium text-amber-700">
+                              Setup on login
+                            </span>
+                          )}
+                        </td>
                         <td className="py-2.5 px-3">
                           {isEditingRow && !isCurrent ? (
                             <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
@@ -859,20 +1614,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               </>
                             ) : (
                               <>
-                                {isCurrent ? (
+                                {isCurrent && (
                                   <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#0071e3] mr-1">
                                     <UserCheck className="w-3.5 h-3.5" />
-                                    Active
+                                    Signed In
                                   </span>
-                                ) : user.active ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => onSwitchUser(user.id)}
-                                    className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white/80 hover:bg-white border border-blue-200/80 rounded-lg cursor-pointer whitespace-nowrap"
-                                  >
-                                    Switch To
-                                  </button>
-                                ) : null}
+                                )}
                                 {canManageRoles && (
                                   <>
                                     <button
@@ -917,8 +1664,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             {canManageRoles && (
               <form
-                onSubmit={handleAddUser}
-                className="mt-4 pt-4 border-t border-slate-200/60 grid grid-cols-1 sm:grid-cols-5 gap-2.5"
+                onSubmit={(e) => void handleAddUser(e)}
+                className="mt-4 pt-4 border-t border-slate-200/60 grid grid-cols-1 sm:grid-cols-6 gap-2.5"
               >
                 <input
                   type="text"
@@ -954,24 +1701,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </option>
                   ))}
                 </select>
+                <input
+                  type="password"
+                  minLength={6}
+                  value={newUserPassword}
+                  onChange={(e) => setNewUserPassword(e.target.value)}
+                  placeholder="Initial password (optional)"
+                  className="glass-input px-3 py-2 text-xs rounded-xl"
+                />
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl cursor-pointer whitespace-nowrap"
+                  disabled={addingUserBusy}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl cursor-pointer whitespace-nowrap disabled:opacity-50"
                 >
-                  Add Staff Account
+                  {addingUserBusy ? 'Saving...' : 'Add Staff Account'}
                 </button>
               </form>
             )}
           </section>
 
-          {/* Role Permission Matrix */}
+          {/* Role Permission Matrix Overview */}
           <section className="glass-panel rounded-2xl p-5 sm:p-6">
             <div className="mb-4">
               <h2 className="font-display text-base font-bold text-slate-900">
-                Role Permission Matrix
+                Role Comparison Matrix
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Granular access controls applied immediately across Product Collection, Phone Call, Export, and Settings
+                Side-by-side matrix of all permissions across active roles
               </p>
             </div>
 
@@ -1000,12 +1756,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </td>
                       {roles.map((role) => {
                         const checked = role.permissions.includes(perm.key);
+                        const disabled =
+                          !canManageRoles || role.id === 'role-super-admin';
                         return (
                           <td key={role.id} className="py-2.5 px-3 text-center">
                             <input
                               type="checkbox"
                               checked={checked}
-                              disabled={!canManageRoles}
+                              disabled={disabled}
                               onChange={() =>
                                 handleTogglePermission(role.id, perm.key)
                               }
@@ -1020,35 +1778,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </tbody>
               </table>
             </div>
-
-            {canManageRoles && (
-              <form
-                onSubmit={handleAddRole}
-                className="mt-4 pt-4 border-t border-slate-200/60 flex flex-col sm:flex-row gap-2.5"
-              >
-                <input
-                  type="text"
-                  required
-                  value={newRoleName}
-                  onChange={(e) => setNewRoleName(e.target.value)}
-                  placeholder="New role name (e.g. Billing Auditor)"
-                  className="glass-input flex-1 px-3 py-2 text-xs rounded-xl"
-                />
-                <input
-                  type="text"
-                  value={newRoleDesc}
-                  onChange={(e) => setNewRoleDesc(e.target.value)}
-                  placeholder="Short description"
-                  className="glass-input flex-1 px-3 py-2 text-xs rounded-xl"
-                />
-                <button
-                  type="submit"
-                  className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl whitespace-nowrap cursor-pointer"
-                >
-                  Create Role
-                </button>
-              </form>
-            )}
           </section>
 
           {/* Per-User Custom Permissions Modal */}

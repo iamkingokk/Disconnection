@@ -23,17 +23,22 @@ import {
   MONTHS,
   MonthKey,
   PhoneCallRecord,
+  RoleDefinition,
+  UserAccount,
 } from '../types/portal';
 import {
   computeMonthlyCallReport,
   createMonthlyCallReportWorkbook,
   formatPortalDateTime,
   getMonthKeyFromDate,
+  getVisibleCallLogsForUser,
 } from '../utils/portalLogic';
 
 interface CallReportViewProps {
   callLogs: CallLogEntry[];
   phoneCalls: PhoneCallRecord[];
+  activeUser: UserAccount;
+  roles: RoleDefinition[];
   canExport: boolean;
 }
 
@@ -44,6 +49,8 @@ function formatDateTime(iso: string): string {
 export const CallReportView: React.FC<CallReportViewProps> = ({
   callLogs,
   phoneCalls,
+  activeUser,
+  roles,
   canExport,
 }) => {
   const [selectedMonth, setSelectedMonth] = useState<MonthKey | 'All'>(() =>
@@ -51,34 +58,42 @@ export const CallReportView: React.FC<CallReportViewProps> = ({
   );
   const [selectedAgent, setSelectedAgent] = useState<string>('All');
 
+  const { isUserScoped, visibleLogs: userScopedCallLogs } = useMemo(
+    () => getVisibleCallLogsForUser(callLogs, activeUser, roles),
+    [callLogs, activeUser, roles]
+  );
+
   const monthCallCounts = useMemo(() => {
     const map: Record<string, number> = {};
     for (const m of MONTHS) map[m] = 0;
-    for (const log of callLogs) {
+    for (const log of userScopedCallLogs) {
       map[log.month] = (map[log.month] ?? 0) + 1;
     }
     return map;
-  }, [callLogs]);
+  }, [userScopedCallLogs]);
 
   const report = useMemo(
-    () => computeMonthlyCallReport(callLogs, selectedMonth, phoneCalls),
-    [callLogs, selectedMonth, phoneCalls]
+    () => computeMonthlyCallReport(userScopedCallLogs, selectedMonth, phoneCalls),
+    [userScopedCallLogs, selectedMonth, phoneCalls]
   );
 
   const visibleLogs = useMemo(() => {
-    if (selectedAgent === 'All') return report.filteredLogs;
+    if (isUserScoped || selectedAgent === 'All') return report.filteredLogs;
     return report.filteredLogs.filter(
       (log) => (log.callBy.trim() || 'Unassigned') === selectedAgent
     );
-  }, [report.filteredLogs, selectedAgent]);
+  }, [report.filteredLogs, selectedAgent, isUserScoped]);
 
   const topAgent = report.agentStats[0];
 
   const handleExportReport = () => {
     const wb = createMonthlyCallReportWorkbook(report, selectedMonth);
+    const filePrefix = isUserScoped
+      ? `${activeUser.name.replace(/\s+/g, '_')}_Call_Report`
+      : 'Monthly_Call_Report';
     XLSX.writeFile(
       wb,
-      `Monthly_Call_Report_${selectedMonth}_${new Date().toISOString().slice(0, 10)}.xlsx`
+      `${filePrefix}_${selectedMonth}_${new Date().toISOString().slice(0, 10)}.xlsx`
     );
   };
 
@@ -88,14 +103,31 @@ export const CallReportView: React.FC<CallReportViewProps> = ({
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div className="min-w-0">
           <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-slate-900">
-            Monthly Call Report
+            {isUserScoped ? 'My Monthly Call Report' : 'Monthly Call Report'}
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Per-user monthly call performance — see exactly who called how many subscribers, reasons, and call dates.
+            {isUserScoped
+              ? `Showing only calls logged by ${activeUser.name} — track your monthly call total, subscribers reached, and reasons.`
+              : 'Per-user monthly call performance — see exactly who called how many subscribers, reasons, and call dates.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
+          {!isUserScoped && report.agentStats.length > 0 && (
+            <select
+              aria-label="Filter report by calling user"
+              value={selectedAgent}
+              onChange={(e) => setSelectedAgent(e.target.value)}
+              className="glass-input px-3 py-2 text-xs rounded-xl font-medium"
+            >
+              <option value="All">All Users ({report.agentStats.length})</option>
+              {report.agentStats.map((a) => (
+                <option key={a.agentName} value={a.agentName}>
+                  {a.agentName} ({a.totalCalls})
+                </option>
+              ))}
+            </select>
+          )}
           {canExport && (
             <button
               type="button"
@@ -129,7 +161,7 @@ export const CallReportView: React.FC<CallReportViewProps> = ({
               : 'text-slate-600 hover:bg-blue-50 hover:text-slate-900'
           }`}
         >
-          All Months ({callLogs.length})
+          All Months ({userScopedCallLogs.length})
         </button>
         {MONTHS.map((m) => {
           const active = selectedMonth === m;
@@ -171,7 +203,7 @@ export const CallReportView: React.FC<CallReportViewProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="glass-panel rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Total Calls ({selectedMonth})</span>
+            <span>{isUserScoped ? `Your Total Calls (${selectedMonth})` : `Total Calls (${selectedMonth})`}</span>
             <PhoneCall className="w-4 h-4 text-[#0071e3]" />
           </div>
           <p className="font-display text-3xl font-bold text-[#0071e3] tabular-nums mt-2">
@@ -184,27 +216,37 @@ export const CallReportView: React.FC<CallReportViewProps> = ({
 
         <div className="glass-panel rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Active Calling Agents</span>
+            <span>{isUserScoped ? 'Logged Account' : 'Active Calling Agents'}</span>
             <Users className="w-4 h-4 text-sky-600" />
           </div>
-          <p className="font-display text-3xl font-bold text-slate-900 tabular-nums mt-2">
-            {report.activeAgents}
+          <p className="font-display text-xl sm:text-2xl font-bold text-slate-900 truncate tabular-nums mt-2">
+            {isUserScoped ? activeUser.name : report.activeAgents}
           </p>
           <p className="text-[11px] text-slate-500 mt-1">
-            Staff who logged calls in {selectedMonth}
+            {isUserScoped
+              ? 'User-scoped personal call report'
+              : `Staff who logged calls in ${selectedMonth}`}
           </p>
         </div>
 
         <div className="glass-panel rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Top Caller ({selectedMonth})</span>
+            <span>{isUserScoped ? `Top Call Reason (${selectedMonth})` : `Top Caller (${selectedMonth})`}</span>
             <Award className="w-4 h-4 text-amber-500" />
           </div>
           <p className="font-display text-xl font-bold text-slate-900 truncate mt-2.5">
-            {topAgent ? topAgent.agentName : 'No calls yet'}
+            {isUserScoped
+              ? topAgent?.topReason || 'No calls yet'
+              : topAgent
+              ? topAgent.agentName
+              : 'No calls yet'}
           </p>
           <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
-            {topAgent
+            {isUserScoped
+              ? topAgent
+                ? `${topAgent.expiredCalls} Expired · ${topAgent.lockCalls} Lock`
+                : 'Log calls in Phone Call Desk to track'
+              : topAgent
               ? `${topAgent.totalCalls} call${topAgent.totalCalls === 1 ? '' : 's'} (${topAgent.uniqueCustomers} subscribers)`
               : 'Log calls in Phone Call Desk to track'}
           </p>

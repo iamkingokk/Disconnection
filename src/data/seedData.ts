@@ -72,16 +72,24 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     description: 'Oversees Product Collection, Open By technician assignment, Phone Call desk, and Excel exports.',
     permissions: [
       'view_dashboard',
+      'view_phone_call',
+      'add_phone_customer',
+      'log_phone_call',
+      'view_task_list',
+      'add_task',
+      'manage_tasks',
+      'view_product_collection',
       'add_product',
       'edit_product',
       'update_open_by',
-      'manage_pending_products',
-      'log_phone_call',
-      'add_phone_customer',
-      'manage_tasks',
-      'view_call_report',
       'manage_month_locks',
+      'view_pending_products',
+      'manage_pending_products',
+      'view_call_reminders',
+      'edit_call_reminders',
+      'view_call_report',
       'export_excel',
+      'view_settings',
       'manage_categories',
       'sync_sheets',
     ],
@@ -92,8 +100,11 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     description: 'Logs 1st/2nd call remarks on Expired and Lock accounts, marks Done to Task List, and views call reports.',
     permissions: [
       'view_dashboard',
-      'log_phone_call',
+      'view_phone_call',
       'add_phone_customer',
+      'log_phone_call',
+      'view_call_reminders',
+      'edit_call_reminders',
       'view_call_report',
       'export_excel',
     ],
@@ -102,7 +113,12 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     id: 'role-field-tech',
     name: 'Field Technician',
     description: 'Updates ONU/Fiber collection progress and Open By status on assigned Product Collection entries.',
-    permissions: ['view_dashboard', 'edit_product', 'update_open_by'],
+    permissions: [
+      'view_dashboard',
+      'view_product_collection',
+      'edit_product',
+      'update_open_by',
+    ],
   },
 ];
 
@@ -154,18 +170,26 @@ export const DEFAULT_USERS: UserAccount[] = [
 export const DEFAULT_MONTH_LOCKS: Record<MonthKey, MonthLockSetting> =
   createDefaultMonthLocks();
 
+const ENV_VITE_GAS_URL =
+  typeof import.meta !== 'undefined' &&
+  typeof import.meta.env !== 'undefined' &&
+  typeof import.meta.env.VITE_APPS_SCRIPT_URL === 'string'
+    ? import.meta.env.VITE_APPS_SCRIPT_URL.trim()
+    : '';
+
 export const DEFAULT_CONNECTIONS: AppsScriptConnection[] = [
   {
     id: 'conn-unified',
-    name: 'FiberFlow Master Google Sheet (Single Workbook)',
+    name: 'SpeedNet Khulna Master Google Sheet (Single Workbook)',
     target: 'unified',
-    webAppUrl: '',
+    webAppUrl: ENV_VITE_GAS_URL,
     sheetIdOrNote:
-      'Single Google Sheet containing Phone Call, Task List, Jan–Dec (Product Collection) & Call_Logs tabs',
+      'Single Google Sheet containing Phone Call, Task List, Jan–Dec (Product Collection), Call_Logs, Users & Roles tabs',
     autoSync: true,
-    status: 'unconfigured',
-    lastMessage:
-      'Paste your single deployed Google Apps Script Web App URL here to sync Phone Call, Task List & Jan–Dec Product Collection.',
+    status: ENV_VITE_GAS_URL ? 'connected' : 'unconfigured',
+    lastMessage: ENV_VITE_GAS_URL
+      ? 'Auto-connected via environment Web App URL.'
+      : 'Paste your single deployed Google Apps Script Web App URL here to sync Phone Call, Task List & Jan–Dec Product Collection.',
   },
 ];
 

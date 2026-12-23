@@ -8,8 +8,10 @@ import {
   Eye,
   Lock,
   MapPin,
+  PackageCheck,
   Phone,
   PhoneCall,
+  Plus,
   RefreshCw,
   Search,
   Send,
@@ -35,6 +37,7 @@ import {
   isTaskOwnedByUser,
   isTurnOffReason,
   resolveTaskOffice,
+  toHtmlDateInputValue,
 } from '../utils/portalLogic';
 
 const OFFICE_BADGE_STYLES: Record<OfficeBadgeColor, string> = {
@@ -55,9 +58,21 @@ interface TaskListViewProps {
   officeRules: OfficeSequenceRule[];
   monthLocks: Record<MonthKey, MonthLockSetting>;
   canManageTasks: boolean;
+  canAddTask?: boolean;
   canSync?: boolean;
   isSyncing?: boolean;
   onSyncSheets?: () => void;
+  onAddManualTask?: (input: {
+    name: string;
+    custId: string;
+    username: string;
+    packagePlan: string;
+    productRecoveryDate: string;
+    reasonForLeaving: string;
+    address: string;
+    callRemarks: string;
+    callBy: string;
+  }) => void;
   onAssignTaskToCollection: (
     taskId: string,
     assignedUserId: string,
@@ -67,6 +82,8 @@ interface TaskListViewProps {
     reconnectCallDate?: string
   ) => void;
   onJumpToPhoneCall: () => void;
+  externalFocusTaskId?: string | null;
+  onClearExternalFocusTask?: () => void;
 }
 
 function formatDateTime(iso: string): string {
@@ -82,11 +99,15 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   officeRules,
   monthLocks,
   canManageTasks,
+  canAddTask = false,
   canSync = false,
   isSyncing = false,
   onSyncSheets,
+  onAddManualTask,
   onAssignTaskToCollection,
   onJumpToPhoneCall,
+  externalFocusTaskId,
+  onClearExternalFocusTask,
 }) => {
   const [officeFilter, setOfficeFilter] = useState<string>('All');
   const [callerFilter, setCallerFilter] = useState<string>('All');
@@ -105,6 +126,19 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
     null
   );
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [addFormError, setAddFormError] = useState('');
+  const [manualForm, setManualForm] = useState({
+    name: '',
+    custId: '',
+    username: '',
+    packagePlan: categories.plans[0] ?? '',
+    productRecoveryDate: new Date().toISOString().slice(0, 10),
+    reasonForLeaving: categories.reasonsForLeaving[0] ?? 'Turn Off',
+    address: '',
+    callRemarks: '',
+    callBy: activeUser.name,
+  });
 
   // Sheet Month ALWAYS follows the current running calendar month
   const runningMonth: MonthKey = MONTHS[new Date().getMonth()];
@@ -135,12 +169,73 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   }, [activeUser.id, accessScope.canViewAllOffices, visibleOfficeRules]);
 
   useEffect(() => {
+    if (!externalFocusTaskId) return;
+    const match = tasks.find((t) => t.id === externalFocusTaskId);
+    if (match) {
+      setDetailTaskId(match.id);
+    }
+    onClearExternalFocusTask?.();
+  }, [externalFocusTaskId, tasks, onClearExternalFocusTask]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setDetailTaskId(null);
+      if (e.key === 'Escape') {
+        setDetailTaskId(null);
+        setAddModalOpen(false);
+      }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, []);
+
+  const handleOpenAddModal = () => {
+    setAddFormError('');
+    setManualForm({
+      name: '',
+      custId: '',
+      username: '',
+      packagePlan: categories.plans[0] ?? '',
+      productRecoveryDate: new Date().toISOString().slice(0, 10),
+      reasonForLeaving: categories.reasonsForLeaving[0] ?? 'Turn Off',
+      address: '',
+      callRemarks: '',
+      callBy: activeUser.name,
+    });
+    setAddModalOpen(true);
+  };
+
+  const handleSubmitManualTask = (e: React.FormEvent) => {
+    e.preventDefault();
+    setAddFormError('');
+    if (!manualForm.name.trim()) {
+      setAddFormError('Customer Name is required.');
+      return;
+    }
+    if (!manualForm.username.trim()) {
+      setAddFormError('Username is required.');
+      return;
+    }
+    if (!manualForm.packagePlan.trim()) {
+      setAddFormError('Please select a Package from dropdown.');
+      return;
+    }
+    if (!manualForm.productRecoveryDate.trim()) {
+      setAddFormError('Please select Product Recovery Date (kobe open korte hobe).');
+      return;
+    }
+    onAddManualTask?.({
+      name: manualForm.name.trim(),
+      custId: manualForm.custId.trim(),
+      username: manualForm.username.trim(),
+      packagePlan: manualForm.packagePlan.trim(),
+      productRecoveryDate: manualForm.productRecoveryDate.trim(),
+      reasonForLeaving: manualForm.reasonForLeaving.trim(),
+      address: manualForm.address.trim(),
+      callRemarks: manualForm.callRemarks.trim(),
+      callBy: activeUser.name,
+    });
+    setAddModalOpen(false);
+  };
 
   const activeUsers = useMemo(() => users.filter((u) => u.active), [users]);
 
@@ -266,6 +361,16 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
             <PhoneCall className="w-3.5 h-3.5 text-[#0071e3]" />
             Back to Phone Call
           </button>
+          {canAddTask && onAddManualTask && (
+            <button
+              type="button"
+              onClick={handleOpenAddModal}
+              className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl shadow-sm transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Add Customer
+            </button>
+          )}
         </div>
       </div>
 
@@ -463,13 +568,25 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                 ? `Log a call as ${activeUser.name} and click Done (✓) in Phone Call to queue a task in your name.`
                 : 'Complete a call and click Done (✓) in Phone Call to queue subscribers here before Product Collection.'}
             </p>
-            <button
-              type="button"
-              onClick={onJumpToPhoneCall}
-              className="mt-4 px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl cursor-pointer"
-            >
-              Go to Phone Call Desk
-            </button>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {canAddTask && onAddManualTask && (
+                <button
+                  type="button"
+                  onClick={handleOpenAddModal}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Customer
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onJumpToPhoneCall}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-blue-200/80 hover:bg-blue-50 rounded-xl cursor-pointer"
+              >
+                Go to Phone Call Desk
+              </button>
+            </div>
           </div>
         ) : (
           <div className="overflow-x-auto portal-scroll">
@@ -594,9 +711,16 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                         <span className="block font-medium text-slate-800">
                           {task.callReason}
                         </span>
-                        <span className="block text-[11px] font-mono text-slate-400 mt-0.5">
-                          {formatDateTime(task.calledAt)}
-                        </span>
+                        {task.productRecoveryDate ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-700 bg-teal-50 border border-teal-200/80 px-2 py-0.5 rounded-full mt-0.5">
+                            <CalendarClock className="w-3 h-3" />
+                            Open: {formatPortalDate(task.productRecoveryDate)}
+                          </span>
+                        ) : (
+                          <span className="block text-[11px] font-mono text-slate-400 mt-0.5">
+                            {formatDateTime(task.calledAt)}
+                          </span>
+                        )}
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
@@ -881,11 +1005,23 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                         </p>
                       </div>
                     </div>
-                    <div className="pt-2 border-t border-slate-200/60">
-                      <p className="text-[11px] text-slate-500">Call Remarks</p>
-                      <p className="text-slate-700 mt-0.5 leading-relaxed">
-                        {detailTask.callRemarks || 'No call remarks recorded.'}
-                      </p>
+                    <div className="pt-2 border-t border-slate-200/60 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[11px] text-slate-500">Call Remarks</p>
+                        <p className="text-slate-700 mt-0.5 leading-relaxed">
+                          {detailTask.callRemarks || 'No call remarks recorded.'}
+                        </p>
+                      </div>
+                      {detailTask.productRecoveryDate && (
+                        <div className="px-3 py-1.5 rounded-xl bg-teal-50 border border-teal-200 text-teal-900">
+                          <p className="text-[10px] font-bold uppercase tracking-wider text-teal-700">
+                            Product Recovery Date
+                          </p>
+                          <p className="font-mono font-semibold text-xs">
+                            {formatPortalDate(detailTask.productRecoveryDate)}
+                          </p>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1069,6 +1205,231 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
             </div>
           );
         })()}
+
+      {/* Manual Task List Add Customer Modal (Name, Cust ID, Username, Package, Product Recovery Date) */}
+      {addModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add Customer to Task List"
+          className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="glass-popover w-full max-w-lg rounded-3xl overflow-hidden flex flex-col">
+            <div className="px-6 py-4 border-b border-slate-200/70 flex items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-bold text-slate-900 flex items-center gap-2">
+                  <PackageCheck className="w-5 h-5 text-[#0071e3]" />
+                  Add Customer (Task List)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Manual entry for product open/recovery tracking with date reminder
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddModalOpen(false)}
+                aria-label="Close add customer dialog"
+                className="p-2 rounded-full text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitManualTask} className="p-6 space-y-4">
+              {addFormError && (
+                <div
+                  role="alert"
+                  className="px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-medium text-rose-700"
+                >
+                  {addFormError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Name *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={manualForm.name}
+                    onChange={(e) =>
+                      setManualForm((prev) => ({ ...prev, name: e.target.value }))
+                    }
+                    placeholder="Customer full name"
+                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Cust ID
+                  </label>
+                  <input
+                    type="text"
+                    value={manualForm.custId}
+                    onChange={(e) =>
+                      setManualForm((prev) => ({ ...prev, custId: e.target.value }))
+                    }
+                    placeholder="e.g. 1250"
+                    className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Username *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={manualForm.username}
+                    onChange={(e) =>
+                      setManualForm((prev) => ({ ...prev, username: e.target.value }))
+                    }
+                    placeholder="e.g. net_hasib09"
+                    className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Package *
+                  </label>
+                  <select
+                    required
+                    value={manualForm.packagePlan}
+                    onChange={(e) =>
+                      setManualForm((prev) => ({
+                        ...prev,
+                        packagePlan: e.target.value,
+                      }))
+                    }
+                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
+                  >
+                    {categories.plans.length === 0 ? (
+                      <option value="Unspecified">Unspecified</option>
+                    ) : (
+                      categories.plans.map((p) => (
+                        <option key={p} value={p}>
+                          {p}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Product Recovery Date (Kobe Open Korte Hobe) *
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={toHtmlDateInputValue(manualForm.productRecoveryDate)}
+                  onChange={(e) =>
+                    setManualForm((prev) => ({
+                      ...prev,
+                      productRecoveryDate: e.target.value,
+                    }))
+                  }
+                  className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
+                />
+                <p className="text-[11px] text-teal-700 font-medium mt-1.5 flex items-center gap-1.5">
+                  <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+                  Oi date-e auto reminder ashbe: &ldquo;Ajke ei user er product open korte hobe&rdquo;
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Reason for Leaving
+                  </label>
+                  <select
+                    value={manualForm.reasonForLeaving}
+                    onChange={(e) =>
+                      setManualForm((prev) => ({
+                        ...prev,
+                        reasonForLeaving: e.target.value,
+                      }))
+                    }
+                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
+                  >
+                    <option value="">Select Reason...</option>
+                    {categories.reasonsForLeaving.map((r) => (
+                      <option key={r} value={r}>
+                        {r}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Input By (Kon Person Eita Dise)
+                  </label>
+                  <input
+                    type="text"
+                    disabled
+                    value={activeUser.name}
+                    className="glass-input w-full px-3 py-2 text-xs rounded-xl bg-slate-100 text-slate-700 font-medium cursor-not-allowed"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Address
+                  </label>
+                  <input
+                    type="text"
+                    value={manualForm.address}
+                    onChange={(e) =>
+                      setManualForm((prev) => ({ ...prev, address: e.target.value }))
+                    }
+                    placeholder="Customer address"
+                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Remarks
+                  </label>
+                  <input
+                    type="text"
+                    value={manualForm.callRemarks}
+                    onChange={(e) =>
+                      setManualForm((prev) => ({ ...prev, callRemarks: e.target.value }))
+                    }
+                    placeholder="Task or call remarks"
+                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-200/70 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAddModalOpen(false)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl shadow-sm cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" />
+                  Add Task
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

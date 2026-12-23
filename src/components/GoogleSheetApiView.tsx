@@ -28,9 +28,11 @@ interface GoogleSheetApiViewProps {
     tasks: number;
     products: number;
     callLogs: number;
+    users?: number;
   };
   busyConnectionId: string | null;
   canSyncSheets: boolean;
+  serverEnvGasUrl?: string;
 }
 
 const DEPLOY_STEPS = [
@@ -66,6 +68,8 @@ const AUTO_CREATED_SHEETS = [
   { name: 'Task List', desc: 'Single tab · Stage 2 caller tasks' },
   { name: 'Jan – Dec (12 Tabs)', desc: 'Monthly Product Collection tabs' },
   { name: 'Call_Logs', desc: 'Monthly agent call history' },
+  { name: 'Users & Roles', desc: 'Staff accounts, roles & permissions' },
+  { name: 'Settings', desc: 'Dropdown categories & call reason rules' },
 ];
 
 export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
@@ -79,14 +83,16 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
   cachedCounts,
   busyConnectionId,
   canSyncSheets,
+  serverEnvGasUrl = '',
 }) => {
   const [showScriptCode, setShowScriptCode] = useState(true);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedVercelUrl, setCopiedVercelUrl] = useState(false);
   const [confirmClearCache, setConfirmClearCache] = useState(false);
 
   const primaryConn: AppsScriptConnection = connections[0] ?? {
     id: 'conn-unified',
-    name: 'FiberFlow Master Google Sheet (Single Workbook)',
+    name: 'SpeedNet Khulna Master Google Sheet (Single Workbook)',
     target: 'unified',
     webAppUrl: '',
     sheetIdOrNote:
@@ -122,7 +128,9 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
     }
   };
 
-  const handleDownloadScript = (filename: 'Code.gs' | 'fiberflow-apps-script.js') => {
+  const handleDownloadScript = (
+    filename: 'Code.gs' | 'speednet-khulna-apps-script.js'
+  ) => {
     const blob = new Blob([GOOGLE_APPS_SCRIPT_CODE], {
       type: 'text/javascript;charset=utf-8',
     });
@@ -170,7 +178,7 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
 
           <button
             type="button"
-            onClick={() => handleDownloadScript('fiberflow-apps-script.js')}
+            onClick={() => handleDownloadScript('speednet-khulna-apps-script.js')}
             className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white/80 hover:bg-white border border-blue-200/80 rounded-xl transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-[#0071e3]" />
@@ -250,7 +258,7 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
             <p className="text-xs text-slate-500 mt-1">
               Single Workbook Tabs:{' '}
               <span className="font-medium text-slate-700">
-                Phone Call + Task List + Jan–Dec (Product Collection) + Call_Logs
+                Phone Call + Task List + Jan–Dec (Product Collection) + Call_Logs + Users &amp; Roles
               </span>
               <span className="mx-2 text-slate-300" aria-hidden="true">
                 ·
@@ -380,12 +388,91 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
           </p>
         )}
 
+        {/* Vercel Permanent Auto-Connect Panel */}
+        <div className="rounded-xl bg-blue-50/65 border border-blue-100 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-[11px]">
+          <div className="min-w-0">
+            {serverEnvGasUrl &&
+            primaryConn.webAppUrl.trim() === serverEnvGasUrl.trim() ? (
+              <p className="text-emerald-800 font-medium">
+                <strong>Vercel Permanent Auto-Connect Active:</strong>{' '}
+                <code className="font-mono">APPS_SCRIPT_URL</code> is configured
+                on the server — every browser, phone, and installed app shortcut
+                connects automatically without re-pasting.
+              </p>
+            ) : serverEnvGasUrl ? (
+              <p className="text-slate-700">
+                <strong>Vercel Env Detected:</strong> Server has{' '}
+                <code className="font-mono">APPS_SCRIPT_URL</code> configured.
+                Click to switch to the server&apos;s permanent URL.
+              </p>
+            ) : (
+              <p className="text-slate-700">
+                <strong>Vercel Permanent Auto-Connect:</strong> Add{' '}
+                <code className="font-mono font-semibold text-slate-900">
+                  APPS_SCRIPT_URL
+                </code>{' '}
+                in Vercel → Project Settings → Environment Variables (with your{' '}
+                <code className="font-mono">/exec</code> URL) so Vercel &amp;
+                installed app shortcuts never ask to reconnect again.
+              </p>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {serverEnvGasUrl &&
+              primaryConn.webAppUrl.trim() !== serverEnvGasUrl.trim() &&
+              canSyncSheets && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updatePrimaryConnection({
+                      webAppUrl: serverEnvGasUrl,
+                      status: 'connected',
+                      autoSync: true,
+                    })
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-[#0071e3] hover:bg-[#0062c4] text-white font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  Use Vercel Env URL
+                </button>
+              )}
+            {urlValid && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(primaryConn.webAppUrl.trim());
+                    setCopiedVercelUrl(true);
+                    setTimeout(() => setCopiedVercelUrl(false), 2000);
+                  } catch {
+                    // ignore clipboard rejection
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg bg-white hover:bg-blue-50 border border-blue-200 text-slate-700 font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                {copiedVercelUrl ? (
+                  <>
+                    <Check className="w-3 h-3 text-emerald-600" />
+                    Copied URL
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3 text-[#0071e3]" />
+                    Copy URL for Vercel
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+
         {onClearLocalCache && (
           <div className="pt-3 border-t border-blue-100/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="text-[11px] text-slate-600">
               <span className="font-semibold text-slate-800">Browser Cache:</span>{' '}
               {cachedCounts
-                ? `${cachedCounts.phoneCalls} Phone Call · ${cachedCounts.tasks} Task List · ${cachedCounts.products} Product Collection · ${cachedCounts.callLogs} Call Logs`
+                ? `${cachedCounts.phoneCalls} Phone Call · ${cachedCounts.tasks} Task List · ${cachedCounts.products} Product Collection · ${cachedCounts.callLogs} Call Logs${
+                    typeof cachedCounts.users === 'number' ? ` · ${cachedCounts.users} Users` : ''
+                  }`
                 : 'Stored locally in browser storage'}
               <span className="block sm:inline sm:ml-2 text-slate-400">
                 (Clearing cache resets local browser rows only; Google Sheet URL &amp; settings stay saved)
@@ -466,7 +553,7 @@ export const GoogleSheetApiView: React.FC<GoogleSheetApiViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => handleDownloadScript('fiberflow-apps-script.js')}
+              onClick={() => handleDownloadScript('speednet-khulna-apps-script.js')}
               className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white/85 hover:bg-white border border-blue-200/80 rounded-xl inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />

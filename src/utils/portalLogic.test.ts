@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import {
   applyDuplicatePatchToProductRecord,
+  buildManualTaskRecord,
   buildPhoneCallExcelRows,
   buildProductRecordFromTask,
+  buildTaskAssignmentMessage,
   buildTaskFromPhoneCall,
   buildUserIdMonthsIndex,
+  canUserAccessNavTab,
   canUserControlProductRecord,
   composeCustomerAddress,
   computeActiveAlertsForUser,
@@ -29,9 +32,12 @@ import {
   formatCustIdRange,
   formatPortalDate,
   formatPortalDateTime,
+  formatReminderNotificationBody,
+  getAccessibleNavTabs,
   getNextSerialNumber,
   getProductEquipmentMicroStatus,
   getProductEquipmentSummaryStatus,
+  getVisibleCallLogsForUser,
   getVisiblePhoneCallsForUser,
   getVisibleProductsForUser,
   getVisibleTasksForUser,
@@ -40,6 +46,7 @@ import {
   isMonthSheetLocked,
   isPhoneCallUncalled,
   isProductEquipmentAnyPending,
+  isTaskAssignmentMessageForUser,
   isTaskOwnedByUser,
   isValidAppsScriptUrl,
   mergeTaskIntoProductRecord,
@@ -47,6 +54,7 @@ import {
   parseExpDateToTimestamp,
   parsePhoneCallUploadSheet,
   parseProductCollectionUploadSheet,
+  partitionCallRemindersBySchedule,
   resolveOfficeByCustId,
   sortPhoneCallsByExpDate,
   toHtmlDateInputValue,
@@ -68,7 +76,12 @@ import {
   TEST_PRODUCTS as SAMPLE_PRODUCTS,
   TEST_TASKS as SAMPLE_TASKS,
 } from './portalTestFixtures';
-import { PHONE_CALL_EXPORT_HEADERS, PHONE_CALL_SHEET_HEADERS } from '../types/portal';
+import {
+  ALL_PERMISSIONS,
+  PAGE_PERMISSION_MATRIX,
+  PHONE_CALL_EXPORT_HEADERS,
+  PHONE_CALL_SHEET_HEADERS,
+} from '../types/portal';
 
 test('isEquipmentPending treats Pending and empty as pending, Collected/Opened/N/A as resolved', () => {
   assert.equal(isEquipmentPending('Pending'), true);
@@ -164,7 +177,8 @@ test('hasPermission enforces role-based access control accurately', () => {
   const callAgent = DEFAULT_USERS[1];
   assert.equal(hasPermission(superAdmin, DEFAULT_ROLES, 'manage_roles'), true);
   assert.equal(hasPermission(callAgent, DEFAULT_ROLES, 'log_phone_call'), true);
-  assert.equal(hasPermission(callAgent, DEFAULT_ROLES, 'delete_product'), false);
+  assert.equal(ALL_PERMISSIONS.some((p) => (p.key as string) === 'delete_product'), false);
+  assert.equal(hasPermission(callAgent, DEFAULT_ROLES, 'add_product'), false);
   assert.equal(hasPermission(callAgent, DEFAULT_ROLES, 'manage_roles'), false);
 });
 
@@ -1013,5 +1027,418 @@ test('computeAllCallRemindersForUser scopes reminders strictly by caller for age
   assert.equal(GOOGLE_APPS_SCRIPT_CODE.includes('ensureNotificationSheet'), false);
   assert.equal(GOOGLE_APPS_SCRIPT_CODE.includes('logNotification'), false);
 });
+
+test('getAccessibleNavTabs & canUserAccessNavTab hide unauthorized pages dedicatedly per role and custom override', () => {
+  const superAdmin = DEFAULT_USERS[0]; // role-super-admin
+  const callAgent = DEFAULT_USERS[1]; // role-call-agent
+  const opsManager = DEFAULT_USERS[2]; // role-ops-manager
+  const fieldTech = DEFAULT_USERS[3]; // role-field-tech
+
+  // Super Admin & Operations Manager see all 9 nav tabs
+  assert.equal(getAccessibleNavTabs(superAdmin, DEFAULT_ROLES).length, 9);
+  assert.equal(getAccessibleNavTabs(opsManager, DEFAULT_ROLES).length, 9);
+
+  // Call Center Agent strictly sees Dashboard, Phone Call, Call Reminders, Call Report (hides Task List, Product Collection, Pending Product, Google Sheet API, Settings)
+  assert.deepEqual(getAccessibleNavTabs(callAgent, DEFAULT_ROLES), [
+    'dashboard',
+    'phone_call',
+    'call_reminders',
+    'call_report',
+  ]);
+  assert.equal(canUserAccessNavTab(callAgent, DEFAULT_ROLES, 'task_list'), false);
+  assert.equal(canUserAccessNavTab(callAgent, DEFAULT_ROLES, 'product_collection'), false);
+  assert.equal(canUserAccessNavTab(callAgent, DEFAULT_ROLES, 'pending_product'), false);
+  assert.equal(canUserAccessNavTab(callAgent, DEFAULT_ROLES, 'google_sheet_api'), false);
+  assert.equal(canUserAccessNavTab(callAgent, DEFAULT_ROLES, 'settings'), false);
+
+  // Field Technician strictly sees Dashboard and Product Collection (hides Phone Call, Task List, Pending Product, Call Reminders, Call Report, Google Sheet API, Settings)
+  assert.deepEqual(getAccessibleNavTabs(fieldTech, DEFAULT_ROLES), [
+    'dashboard',
+    'product_collection',
+  ]);
+  assert.equal(canUserAccessNavTab(fieldTech, DEFAULT_ROLES, 'phone_call'), false);
+  assert.equal(canUserAccessNavTab(fieldTech, DEFAULT_ROLES, 'pending_product'), false);
+
+  // Per-user customPermissions grants Pending Product & removes Dashboard dynamically
+  const customizedTech = {
+    ...fieldTech,
+    customPermissions: ['edit_product' as const, 'manage_pending_products' as const],
+  };
+  assert.deepEqual(getAccessibleNavTabs(customizedTech, DEFAULT_ROLES), [
+    'product_collection',
+    'pending_product',
+  ]);
+});
+
+test('getVisibleCallLogsForUser strictly isolates Monthly Call Report to active caller for non-admin users', async () => {
+  const superAdmin = DEFAULT_USERS[0];
+  const nusrat = DEFAULT_USERS[1]; // Call Center Agent (Nusrat Jahan)
+  const sadman = DEFAULT_USERS[4]; // Call Center Agent (Sadman Sakib)
+
+  const logs = [
+    {
+      ...SAMPLE_CALL_LOGS[0],
+      id: 'cl-u1',
+      callBy: nusrat.name,
+      callByUserId: nusrat.id,
+      month: 'Dec' as const,
+    },
+    {
+      ...SAMPLE_CALL_LOGS[0],
+      id: 'cl-u2',
+      callBy: nusrat.name,
+      callByUserId: undefined, // legacy name-only fallback
+      month: 'Dec' as const,
+    },
+    {
+      ...SAMPLE_CALL_LOGS[0],
+      id: 'cl-u3',
+      callBy: sadman.name,
+      callByUserId: sadman.id,
+      month: 'Dec' as const,
+    },
+  ];
+
+  // Nusrat sees ONLY her 2 calls
+  const nusratScope = getVisibleCallLogsForUser(logs, nusrat, DEFAULT_ROLES);
+  assert.equal(nusratScope.isUserScoped, true);
+  assert.equal(nusratScope.visibleLogs.length, 2);
+  const nusratReport = computeMonthlyCallReport(nusratScope.visibleLogs, 'Dec', SAMPLE_PHONE_CALLS);
+  assert.equal(nusratReport.totalCalls, 2);
+  assert.equal(nusratReport.agentStats.length, 1);
+  assert.equal(nusratReport.agentStats[0].agentName, nusrat.name);
+
+  // Sadman sees ONLY his 1 call
+  const sadmanScope = getVisibleCallLogsForUser(logs, sadman, DEFAULT_ROLES);
+  assert.equal(sadmanScope.isUserScoped, true);
+  assert.equal(sadmanScope.visibleLogs.length, 1);
+  assert.equal(sadmanScope.visibleLogs[0].id, 'cl-u3');
+
+  // Super Admin oversees all 3 calls across users
+  const adminScope = getVisibleCallLogsForUser(logs, superAdmin, DEFAULT_ROLES);
+  assert.equal(adminScope.isUserScoped, false);
+  assert.equal(adminScope.visibleLogs.length, 3);
+
+  // Code.gs creates and syncs Users & Roles tabs
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("const USERS_SHEET_NAME = 'Users';"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("const ROLES_SHEET_NAME = 'Roles';"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('ensureUsersSheet(ss)'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('ensureRolesSheet(ss)'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("action === 'syncUsersRoles'"));
+});
+
+test('Code.gs maintains full round-trip sync columns for Turn Off, Pending Products, Reminders, Queue Archive, and Call_Logs', async () => {
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+
+  // Auto-upgrade trailing headers for existing spreadsheets
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('ensureTrailingHeaders_'));
+
+  // Product Collection trailing fields
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Reconnect Month'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Reconnect Call Date'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Reconnect Call Completed'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Pending Call By'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Pending Follow-Up Date'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Assigned User ID'"));
+
+  // Phone Call trailing fields (queue archive, active outside, recall/follow-up, caller user ID)
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Archived From Queue'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Marked Active Outside'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Needs Recall'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Follow-Up Date'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Follow-Up Resolved'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Call By User ID'"));
+
+  // fetchAll restores callLogs for Monthly Call Report after Pull Sheet
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('callLogs: callLogs'));
+});
+
+test('Call Reminder notifications partition Today vs Upcoming with 4-field format, and Task Assignment triggers assignee auto-message', async () => {
+  const staff = DEFAULT_USERS[1]; // Nusrat Jahan
+  const other = DEFAULT_USERS[2]; // Tanvir Ahmed
+  const refDate = new Date('2026-12-20T10:00:00Z');
+
+  const phoneCalls = [
+    {
+      ...SAMPLE_PHONE_CALLS[0],
+      id: 'call-today-1',
+      custId: 'CID-8810',
+      username: 'rahim_today',
+      name: 'Rahim Uddin',
+      reason: 'Follow Up Call',
+      followUpDate: '20 December 2026',
+      followUpResolved: false,
+      callBy: staff.name,
+      callByUserId: staff.id,
+    },
+    {
+      ...SAMPLE_PHONE_CALLS[0],
+      id: 'call-upcoming-1',
+      custId: 'CID-8820',
+      username: 'karim_upcoming',
+      name: 'Karim Mia',
+      reason: 'Follow Up Call',
+      followUpDate: '27 December 2026',
+      followUpResolved: false,
+      callBy: staff.name,
+      callByUserId: staff.id,
+    },
+  ];
+
+  const reminders = computeAllCallRemindersForUser(
+    phoneCalls,
+    [],
+    staff,
+    DEFAULT_ROLES,
+    DEFAULT_OFFICE_SEQUENCES,
+    refDate
+  );
+  const partitioned = partitionCallRemindersBySchedule(reminders);
+  assert.equal(partitioned.todayCalls.length, 1);
+  assert.equal(partitioned.upcomingCalls.length, 1);
+  assert.equal(partitioned.todayCalls[0].custId, 'CID-8810');
+  assert.equal(partitioned.upcomingCalls[0].custId, 'CID-8820');
+
+  const formattedBody = formatReminderNotificationBody({
+    name: partitioned.todayCalls[0].customerName,
+    custId: partitioned.todayCalls[0].custId,
+    username: partitioned.todayCalls[0].username,
+    reason: partitioned.todayCalls[0].reasonLabel,
+  });
+  assert.equal(
+    formattedBody,
+    'Name: Rahim Uddin\nCust ID: CID-8810\nUser Name: rahim_today\nReason: Follow Up Call'
+  );
+
+  // Task assignment builds product record with taskAlertPending + targeted TaskAssignmentMessage
+  const task = {
+    ...SAMPLE_TASKS[0],
+    custId: 'CID-9911',
+    username: 'assigned_user_01',
+    name: 'Salma Akter',
+    reasonForLeaving: 'Shifted Location',
+  };
+  const createdProd = buildProductRecordFromTask(task, 'Dec', staff, 'Super Admin', []);
+  assert.equal(createdProd.custId, 'CID-9911');
+  assert.equal(createdProd.assignedBy, 'Super Admin');
+  assert.equal(createdProd.taskAlertPending, true);
+
+  const mergedProd = mergeTaskIntoProductRecord(createdProd, task, staff, 'Super Admin');
+  assert.equal(mergedProd.custId, 'CID-9911');
+  assert.equal(mergedProd.taskAlertPending, true);
+
+  const msg = buildTaskAssignmentMessage({
+    assignedUser: staff,
+    assignedBy: 'Super Admin',
+    record: createdProd,
+    task,
+  });
+  assert.equal(isTaskAssignmentMessageForUser(msg, staff), true);
+  assert.equal(isTaskAssignmentMessageForUser(msg, other), false);
+  assert.equal(msg.custId, 'CID-9911');
+  assert.equal(msg.reason, 'Shifted Location');
+
+  // Verify Code.gs trailing task-alert & password-hash columns without adding a Notifications sheet
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Cust ID'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Assigned By'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Task Alert Pending'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Password Hash'"));
+  assert.equal(GOOGLE_APPS_SCRIPT_CODE.includes("'Notifications'"), false);
+
+  // Verify server auth core PBKDF2 hashing and HMAC session cookies
+  const { hashPassword, verifyPassword, signSessionToken, verifySessionToken } = await import(
+    '../../api/_authCore'
+  );
+  const pwHash = hashPassword('Fiber@2026');
+  assert.equal(verifyPassword('Fiber@2026', pwHash), true);
+  assert.equal(verifyPassword('WrongPass', pwHash), false);
+  const token = signSessionToken(staff);
+  assert.ok(token);
+  const decoded = verifySessionToken(token);
+  assert.equal(decoded?.userId, staff.id);
+  assert.equal(verifySessionToken(`${token}tampered`), null);
+});
+
+test('Settings syncs to Google Sheet Settings tab, Page-Wise View/Add/Edit permissions isolate access, and Product Collection delete is permanently disabled', async () => {
+  // 1. Product Collection deletion is permanently absent from ALL_PERMISSIONS & PAGE_PERMISSION_MATRIX
+  assert.equal(ALL_PERMISSIONS.some((p) => (p.key as string) === 'delete_product'), false);
+  const prodRow = PAGE_PERMISSION_MATRIX.find((r) => r.pageId === 'product_collection');
+  assert.ok(prodRow);
+  assert.equal(prodRow?.viewKey, 'view_product_collection');
+  assert.equal(prodRow?.addKey, 'add_product');
+  assert.equal(prodRow?.editKey, 'edit_product');
+  assert.match(prodRow?.note ?? '', /disabled/i);
+
+  // 2. View-only custom role sees authorized pages without Add/Edit rights
+  const viewOnlyRole = {
+    id: 'role-auditor-view-only',
+    name: 'Auditor (View Only)',
+    description: 'Read-only reviewer',
+    permissions: [
+      'view_dashboard' as const,
+      'view_phone_call' as const,
+      'view_task_list' as const,
+      'view_product_collection' as const,
+      'view_pending_products' as const,
+      'view_call_reminders' as const,
+      'view_call_report' as const,
+      'view_settings' as const,
+    ],
+  };
+  const viewOnlyUser = {
+    ...DEFAULT_USERS[1],
+    id: 'usr-view-only',
+    roleId: viewOnlyRole.id,
+  };
+  const rolesWithViewer = [...DEFAULT_ROLES, viewOnlyRole];
+
+  assert.equal(canUserAccessNavTab(viewOnlyUser, rolesWithViewer, 'phone_call'), true);
+  assert.equal(canUserAccessNavTab(viewOnlyUser, rolesWithViewer, 'task_list'), true);
+  assert.equal(canUserAccessNavTab(viewOnlyUser, rolesWithViewer, 'product_collection'), true);
+  assert.equal(canUserAccessNavTab(viewOnlyUser, rolesWithViewer, 'pending_product'), true);
+  assert.equal(canUserAccessNavTab(viewOnlyUser, rolesWithViewer, 'call_reminders'), true);
+  assert.equal(canUserAccessNavTab(viewOnlyUser, rolesWithViewer, 'settings'), true);
+  assert.equal(canUserAccessNavTab(viewOnlyUser, rolesWithViewer, 'google_sheet_api'), false);
+
+  assert.equal(hasPermission(viewOnlyUser, rolesWithViewer, 'add_phone_customer'), false);
+  assert.equal(hasPermission(viewOnlyUser, rolesWithViewer, 'log_phone_call'), false);
+  assert.equal(hasPermission(viewOnlyUser, rolesWithViewer, 'manage_tasks'), false);
+  assert.equal(hasPermission(viewOnlyUser, rolesWithViewer, 'add_product'), false);
+  assert.equal(hasPermission(viewOnlyUser, rolesWithViewer, 'edit_product'), false);
+  assert.equal(hasPermission(viewOnlyUser, rolesWithViewer, 'manage_pending_products'), false);
+  assert.equal(hasPermission(viewOnlyUser, rolesWithViewer, 'edit_call_reminders'), false);
+  assert.equal(hasPermission(viewOnlyUser, rolesWithViewer, 'manage_categories'), false);
+
+  // 3. Code.gs supports Settings tab sync/pull & permanently disables deleteProduct (while never adding Notifications tab)
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("const SETTINGS_SHEET_NAME = 'Settings';"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('ensureSettingsSheet(ss)'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('syncSettingsSheet_'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("action === 'syncCategories'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('Deleting Product Collection records is disabled.'));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('categories: categories'));
+  assert.equal(GOOGLE_APPS_SCRIPT_CODE.includes("'Notifications'"), false);
+});
+
+test('Task List manual Add Customer schedules Product Recovery Date reminders, carries into Product Collection, and clears once collected', async () => {
+  const opsManager = DEFAULT_USERS[2]; // Rafiq Ahmed (Operations Manager)
+  const techUser = DEFAULT_USERS[3]; // Hasan Mahmud (Field Technician)
+  const refDate = new Date('2026-12-20T09:00:00Z');
+
+  // 1. Permission matrix exposes add_task on task_list
+  const taskRow = PAGE_PERMISSION_MATRIX.find((r) => r.pageId === 'task_list');
+  assert.equal(taskRow?.addKey, 'add_task');
+  assert.equal(hasPermission(opsManager, DEFAULT_ROLES, 'add_task'), true);
+  assert.equal(hasPermission(techUser, DEFAULT_ROLES, 'add_task'), false);
+
+  // 2. Manual task scheduled for Today (20 Dec 2026) and Upcoming (25 Dec 2026)
+  const dueTask = buildManualTaskRecord({
+    name: 'Mehedi Hasan',
+    custId: 'CID-7105',
+    username: 'mehedi_khulna',
+    packagePlan: '30 Mbps Silver',
+    productRecoveryDate: '2026-12-20',
+    actorUser: opsManager,
+    existingTasks: [],
+    officeRules: DEFAULT_OFFICE_SEQUENCES,
+  });
+  const upcomingTask = buildManualTaskRecord({
+    name: 'Sadia Afrin',
+    custId: 'CID-7106',
+    username: 'sadia_khulna',
+    packagePlan: '50 Mbps Gold',
+    productRecoveryDate: '2026-12-25',
+    actorUser: opsManager,
+    existingTasks: [dueTask],
+    officeRules: DEFAULT_OFFICE_SEQUENCES,
+  });
+
+  assert.equal(dueTask.isManualTask, true);
+  assert.equal(dueTask.productRecoveryDate, '20 December 2026');
+  assert.equal(upcomingTask.productRecoveryDate, '25 December 2026');
+
+  // 3. Alerts & Call Reminders emit "Ajke ei user er product open korte hobe" on due date and upcoming prior to date
+  const alertsBeforeAssign = computeActiveAlertsForUser(
+    [],
+    [],
+    opsManager,
+    DEFAULT_ROLES,
+    DEFAULT_OFFICE_SEQUENCES,
+    refDate,
+    [dueTask, upcomingTask]
+  );
+  assert.equal(alertsBeforeAssign.productRecoveryReminders.length, 1);
+  assert.equal(alertsBeforeAssign.productRecoveryReminders[0].username, 'mehedi_khulna');
+
+  const remindersBeforeAssign = computeAllCallRemindersForUser(
+    [],
+    [],
+    opsManager,
+    DEFAULT_ROLES,
+    DEFAULT_OFFICE_SEQUENCES,
+    refDate,
+    [dueTask, upcomingTask]
+  ).filter((r) => r.type === 'product_recovery');
+  assert.equal(remindersBeforeAssign.length, 2);
+  const dueRem = remindersBeforeAssign.find((r) => r.username === 'mehedi_khulna');
+  const upcomingRem = remindersBeforeAssign.find((r) => r.username === 'sadia_khulna');
+  assert.equal(dueRem?.isDue, true);
+  assert.equal(dueRem?.reasonLabel, 'Ajke ei user er product open korte hobe');
+  assert.equal(upcomingRem?.isDue, false);
+
+  // 4. Moving manual task into Product Collection preserves productRecoveryDate until collected
+  const assignedProduct = buildProductRecordFromTask(
+    dueTask,
+    'Dec',
+    opsManager,
+    opsManager.name,
+    [],
+    DEFAULT_OFFICE_SEQUENCES
+  );
+  assert.equal(assignedProduct.productRecoveryDate, '20 December 2026');
+
+  const alertsInCollectionPending = computeActiveAlertsForUser(
+    [],
+    [assignedProduct],
+    opsManager,
+    DEFAULT_ROLES,
+    DEFAULT_OFFICE_SEQUENCES,
+    refDate,
+    []
+  );
+  assert.equal(alertsInCollectionPending.productRecoveryReminders.length, 1);
+  assert.equal(alertsInCollectionPending.productRecoveryReminders[0].source, 'product');
+
+  // Once ONU, Fiber, TJ, Adapter are all collected, the reminder automatically clears
+  const collectedProduct = {
+    ...assignedProduct,
+    onu: 'Collected',
+    fiber: 'Collected',
+    tj: 'Collected',
+    adapter: 'Collected',
+  };
+  const alertsAfterCollected = computeActiveAlertsForUser(
+    [],
+    [collectedProduct],
+    opsManager,
+    DEFAULT_ROLES,
+    DEFAULT_OFFICE_SEQUENCES,
+    refDate,
+    []
+  );
+  assert.equal(alertsAfterCollected.productRecoveryReminders.length, 0);
+
+  // 5. Code.gs headers include Product Recovery Date & Manual Task
+  const { GOOGLE_APPS_SCRIPT_CODE } = await import('../services/appsScriptApi');
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Product Recovery Date'"));
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes("'Manual Task'"));
+});
+
+
+
+
+
 
 

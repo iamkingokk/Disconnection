@@ -14,7 +14,6 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
-  Trash2,
   Unlock,
   Upload,
   X,
@@ -74,13 +73,11 @@ interface ProductCollectionViewProps {
   pendingTaskCount: number;
   canAdd: boolean;
   canEdit: boolean;
-  canDelete: boolean;
   canUpdateOpenBy: boolean;
   canManageMonthLocks: boolean;
   canExport: boolean;
   canSync: boolean;
   onSaveRecord: (record: ProductCollectionRecord, isNew: boolean) => void;
-  onDeleteRecord: (id: string) => void;
   onQuickFieldChange: (
     id: string,
     field: 'onu' | 'fiber' | 'tj' | 'adapter' | 'openBy',
@@ -135,13 +132,11 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
   pendingTaskCount,
   canAdd,
   canEdit,
-  canDelete,
   canUpdateOpenBy,
   canManageMonthLocks,
   canExport,
   canSync,
   onSaveRecord,
-  onDeleteRecord,
   onQuickFieldChange,
   onBulkUploadParsed,
   onSyncSheets,
@@ -577,7 +572,7 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
             onChange={handleUploadFile}
             className="hidden"
           />
-          {(canAdd || canEdit) && (
+          {canAdd && (
             <button
               type="button"
               onClick={() => {
@@ -994,12 +989,9 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                     monthLocks
                   );
                   const canInlineUpdate =
-                    rowControl.allowed &&
-                    (canUpdateOpenBy || rowControl.isAssignedOverride);
+                    rowControl.allowed && canUpdateOpenBy;
                   const canRowEdit =
-                    rowControl.allowed && (canEdit || rowControl.isAssignedOverride);
-                  const canRowDelete =
-                    canDelete && !rowControl.lockInfo.locked;
+                    rowControl.allowed && canEdit;
 
                   const isSameSheetDup = sameSheetDuplicateKeySet.has(
                     `${row.month}::${row.userId.trim().toLowerCase()}`
@@ -1215,7 +1207,7 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                             <Lock className="w-3 h-3" />
                             Locked
                           </span>
-                        ) : !canRowEdit && !canRowDelete ? (
+                        ) : !canRowEdit ? (
                           <span className="text-[11px] text-slate-400">View only</span>
                         ) : (
                           <>
@@ -1235,16 +1227,6 @@ export const ProductCollectionView: React.FC<ProductCollectionViewProps> = ({
                                 className="p-1.5 rounded-lg text-slate-500 hover:text-[#0071e3] hover:bg-blue-50 transition-colors cursor-pointer"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                            {canRowDelete && (
-                              <button
-                                type="button"
-                                onClick={() => onDeleteRecord(row.id)}
-                                aria-label={`Delete ${row.userName}`}
-                                className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             )}
                           </>

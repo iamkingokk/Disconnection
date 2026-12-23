@@ -5,6 +5,7 @@ import {
   MONTHS,
   MonthKey,
   MonthLockSetting,
+  NavTab,
   OfficeSequenceRule,
   PHONE_CALL_EXPORT_HEADERS,
   PHONE_CALL_SHEET_HEADERS,
@@ -15,6 +16,7 @@ import {
   ProductCollectionRecord,
   ReasonDoneRule,
   RoleDefinition,
+  TaskAssignmentMessage,
   TaskItem,
   UserAccount,
 } from '../types/portal';
@@ -95,11 +97,21 @@ export interface ParsedProductCollectionUpload {
   totalDataRows: number;
 }
 
+export interface ProductRecoveryAlertSummary {
+  id: string;
+  customerName: string;
+  custId: string;
+  username: string;
+  scheduledDate: string;
+  source: 'task' | 'product';
+}
+
 export interface ActivePortalAlerts {
   dueFollowUps: PhoneCallRecord[];
   noResponseRecalls: PhoneCallRecord[];
   turnOffReconnects: ProductCollectionRecord[];
   pendingProductReminders: ProductCollectionRecord[];
+  productRecoveryReminders: ProductRecoveryAlertSummary[];
   totalCount: number;
 }
 
@@ -107,13 +119,15 @@ export type CallReminderType =
   | 'follow_up'
   | 'no_response'
   | 'turn_off'
-  | 'pending_product';
+  | 'pending_product'
+  | 'product_recovery';
 
 export interface UnifiedCallReminderItem {
   id: string;
   type: CallReminderType;
   isDue: boolean;
   customerName: string;
+  custId: string;
   username: string;
   mobile: string;
   plan: string;
@@ -121,11 +135,13 @@ export interface UnifiedCallReminderItem {
   callByUserId?: string;
   scheduledDate: string;
   scheduledMonth?: MonthKey;
+  reasonLabel: string;
   reasonOrDetail: string;
   productMonth?: MonthKey;
   pendingEquipmentList?: string[];
   phoneCallRecord?: PhoneCallRecord;
   productRecord?: ProductCollectionRecord;
+  taskRecord?: TaskItem;
 }
 
 export interface MonthLockEvaluation {
@@ -1195,6 +1211,86 @@ export function buildTaskFromPhoneCall(
 }
 
 /**
+ * Builds a manually added Task List item with Name, Cust ID, Username, Package, and Product Recovery Date.
+ */
+export function buildManualTaskRecord(params: {
+  name: string;
+  custId?: string;
+  username: string;
+  packagePlan: string;
+  productRecoveryDate: string;
+  reasonForLeaving?: string;
+  address?: string;
+  callRemarks?: string;
+  callBy?: string;
+  actorUser: UserAccount;
+  users?: UserAccount[];
+  existingTasks: TaskItem[];
+  officeRules?: OfficeSequenceRule[];
+}): TaskItem {
+  const {
+    name,
+    custId = '',
+    username,
+    packagePlan,
+    productRecoveryDate,
+    reasonForLeaving = '',
+    address = '',
+    callRemarks = '',
+    callBy = '',
+    actorUser,
+    users = [],
+    existingTasks,
+    officeRules = [],
+  } = params;
+  const nowIso = new Date().toISOString();
+  const nextSn = getNextSerialNumber(existingTasks);
+  const cleanCustId = custId.trim();
+  const resolvedOffice = cleanCustId
+    ? resolveOfficeByCustId(cleanCustId, officeRules)
+    : null;
+  const formattedRecoveryDate = productRecoveryDate.trim()
+    ? formatPortalDate(productRecoveryDate)
+    : '';
+  const cleanAddress = address.trim();
+  const cleanReason = reasonForLeaving.trim();
+  const cleanCallBy = callBy.trim() || actorUser.name;
+  const matchedCallByUser = users.find(
+    (u) => u.name.trim().toLowerCase() === cleanCallBy.toLowerCase()
+  );
+  const cleanRemarks =
+    callRemarks.trim() ||
+    (formattedRecoveryDate
+      ? `Product Open / Recovery Date: ${formattedRecoveryDate}`
+      : 'Manually added in Task List');
+
+  return {
+    id: `task-man-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    phoneCallId: '',
+    sn: nextSn,
+    custId: cleanCustId,
+    username: username.trim(),
+    name: name.trim(),
+    mobile: '',
+    address: cleanAddress,
+    packagePlan: packagePlan.trim() || 'Unspecified',
+    officeId: resolvedOffice?.id,
+    officeName: resolvedOffice?.officeName,
+    callStatus: 'Expired',
+    callReason: cleanReason || 'Product Recovery',
+    callRemarks: cleanRemarks,
+    callBy: cleanCallBy,
+    callByUserId: matchedCallByUser?.id ?? actorUser.id,
+    calledAt: nowIso,
+    createdAt: nowIso,
+    status: 'pending_assignment',
+    reasonForLeaving: cleanReason || undefined,
+    productRecoveryDate: formattedRecoveryDate || undefined,
+    isManualTask: true,
+  };
+}
+
+/**
  * Stage 2 -> Stage 3: Converts an Assigned Task into a Product Collection record.
  * Auto-fills columns up to `Plan` (S/L No, User Name, User ID, User Address, Mobile Number, Plan)
  * and carries the branch office cleanly into Product Collection; leaves post-Plan fields ready for entry.
@@ -1253,12 +1349,19 @@ export function buildProductRecordFromTask(
     inputBy,
     openBy: assignedUser.name,
     updatedAt: new Date().toISOString(),
+    custId: task.custId || undefined,
     taskId: task.id,
     assignedUserId: assignedUser.id,
     assignedUserName: assignedUser.name,
+    assignedBy: inputBy,
+    assignedAt: new Date().toISOString(),
+    taskAlertPending: true,
     fromTaskAutoFilled: true,
     officeId: task.officeId ?? resolvedOffice?.id,
     officeName: task.officeName ?? resolvedOffice?.officeName,
+    ...(task.productRecoveryDate
+      ? { productRecoveryDate: formatPortalDate(task.productRecoveryDate) }
+      : {}),
     ...(isTurnOff
       ? {
           reconnectMonth: resolvedReconnectMonth,
@@ -1804,6 +1907,43 @@ export function isTaskOwnedByUser(
   return task.callBy.trim().toLowerCase() === user.name.trim().toLowerCase();
 }
 
+export function isCallLogOwnedByUser(
+  log: Pick<CallLogEntry, 'callBy' | 'callByUserId'>,
+  user: UserAccount | undefined
+): boolean {
+  if (!user) return false;
+  if (log.callByUserId && user.id) {
+    return log.callByUserId === user.id;
+  }
+  return log.callBy.trim().toLowerCase() === user.name.trim().toLowerCase();
+}
+
+/**
+ * User-wise scoping for Monthly Call Report:
+ * - Regular users strictly see ONLY the calls logged by their own active account (`callBy` / `callByUserId`).
+ * - Super Admin (`manage_roles`) can inspect all users' call reports.
+ */
+export function getVisibleCallLogsForUser(
+  callLogs: CallLogEntry[],
+  user: UserAccount | undefined,
+  roles: RoleDefinition[]
+): {
+  isUserScoped: boolean;
+  visibleLogs: CallLogEntry[];
+} {
+  if (!user || !user.active) {
+    return { isUserScoped: true, visibleLogs: [] };
+  }
+  const isAdmin = hasPermission(user, roles, 'manage_roles');
+  if (isAdmin) {
+    return { isUserScoped: false, visibleLogs: callLogs };
+  }
+  return {
+    isUserScoped: true,
+    visibleLogs: callLogs.filter((log) => isCallLogOwnedByUser(log, user)),
+  };
+}
+
 /**
  * Caller & branch isolation for Stage 2 (Task List):
  * - Super Admin (`manage_roles`) can oversee all callers' tasks (subject to office rules if configured).
@@ -1947,7 +2087,8 @@ export function computeActiveAlertsForUser(
   user: UserAccount | undefined,
   roles: RoleDefinition[],
   officeRules: OfficeSequenceRule[],
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  tasks: TaskItem[] = []
 ): ActivePortalAlerts {
   if (!user || !user.active) {
     return {
@@ -1955,6 +2096,7 @@ export function computeActiveAlertsForUser(
       noResponseRecalls: [],
       turnOffReconnects: [],
       pendingProductReminders: [],
+      productRecoveryReminders: [],
       totalCount: 0,
     };
   }
@@ -2026,22 +2168,71 @@ export function computeActiveAlertsForUser(
     );
   });
 
+  const productRecoveryReminders: ProductRecoveryAlertSummary[] = [];
+  const coveredTaskIds = new Set<string>();
+  const userNameNorm = user.name.trim().toLowerCase();
+
+  for (const task of tasks) {
+    if (!task.productRecoveryDate) continue;
+    coveredTaskIds.add(task.id);
+    if (parseExpDateToTimestamp(task.productRecoveryDate) > todayTs) continue;
+    const isMine =
+      isAdmin ||
+      isTaskOwnedByUser(task, user) ||
+      task.assignedUserId === user.id;
+    if (!isMine) continue;
+    productRecoveryReminders.push({
+      id: `rem-pr-task-${task.id}`,
+      customerName: task.name,
+      custId: task.custId?.trim() || '—',
+      username: task.username,
+      scheduledDate: formatPortalDate(task.productRecoveryDate),
+      source: 'task',
+    });
+  }
+
+  for (const prod of products) {
+    if (!prod.productRecoveryDate) continue;
+    if (!isProductEquipmentAnyPending(prod)) continue;
+    if (prod.taskId && coveredTaskIds.has(prod.taskId)) continue;
+    if (parseExpDateToTimestamp(prod.productRecoveryDate) > todayTs) continue;
+    const callerLabel = (prod.assignedUserName || prod.openBy || prod.inputBy || '')
+      .trim()
+      .toLowerCase();
+    const isMine =
+      isAdmin ||
+      prod.assignedUserId === user.id ||
+      callerLabel === userNameNorm;
+    if (!isMine) continue;
+    productRecoveryReminders.push({
+      id: `rem-pr-prod-${prod.id}`,
+      customerName: prod.userName,
+      custId: prod.custId?.trim() || '—',
+      username: prod.userId,
+      scheduledDate: formatPortalDate(prod.productRecoveryDate),
+      source: 'product',
+    });
+  }
+
   return {
     dueFollowUps,
     noResponseRecalls,
     turnOffReconnects,
     pendingProductReminders,
+    productRecoveryReminders,
     totalCount:
       dueFollowUps.length +
       noResponseRecalls.length +
       turnOffReconnects.length +
-      pendingProductReminders.length,
+      pendingProductReminders.length +
+      productRecoveryReminders.length,
   };
 }
 
 /**
  * Builds the complete caller-scoped Call Reminders feed (both Due Now and Upcoming Scheduled)
- * across Follow-Up Calls, No Response Call-Agains, Turn Off Reconnects, and Pending Product Callbacks.
+ * across Follow-Up Calls, No Response Call-Agains, Turn Off Reconnects, Pending Product Callbacks,
+ * and Task List Product Recovery / Open Dates.
  */
 export function computeAllCallRemindersForUser(
   phoneCalls: PhoneCallRecord[],
@@ -2049,7 +2240,8 @@ export function computeAllCallRemindersForUser(
   user: UserAccount | undefined,
   roles: RoleDefinition[],
   _officeRules: OfficeSequenceRule[] = [],
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  tasks: TaskItem[] = []
 ): UnifiedCallReminderItem[] {
   if (!user || !user.active) return [];
 
@@ -2074,19 +2266,22 @@ export function computeAllCallRemindersForUser(
     if (isFollowUpReason(call.reason) && call.followUpDate && !call.followUpResolved) {
       if (matchesCaller(call.callBy, call.callByUserId)) {
         const ts = parseExpDateToTimestamp(call.followUpDate);
+        const reasonLabel = call.reason?.trim() || 'Follow Up Call';
         items.push({
           id: `rem-fu-${call.id}`,
           type: 'follow_up',
           isDue: ts <= todayTs,
           customerName: call.name,
+          custId: call.custId?.trim() || '—',
           username: call.username,
           mobile: call.mobile,
           plan: call.packageName,
           callBy: call.callBy || 'Unassigned',
           callByUserId: call.callByUserId,
           scheduledDate: formatPortalDate(call.followUpDate),
+          reasonLabel,
           reasonOrDetail:
-            call.secondCallRemarks || call.firstCallRemarks || call.reason,
+            call.secondCallRemarks || call.firstCallRemarks || reasonLabel,
           phoneCallRecord: call,
         });
       }
@@ -2094,17 +2289,20 @@ export function computeAllCallRemindersForUser(
 
     if (call.needsRecall && isNoResponseReason(call.reason)) {
       if (matchesCaller(call.callBy, call.callByUserId)) {
+        const reasonLabel = call.reason?.trim() || 'No Response';
         items.push({
           id: `rem-nr-${call.id}`,
           type: 'no_response',
           isDue: true,
           customerName: call.name,
+          custId: call.custId?.trim() || '—',
           username: call.username,
           mobile: call.mobile,
           plan: call.packageName,
           callBy: call.callBy || 'Unassigned',
           callByUserId: call.callByUserId,
           scheduledDate: formatPortalDate(call.lastCalledAt) || 'Call Again',
+          reasonLabel,
           reasonOrDetail:
             call.secondCallRemarks || call.firstCallRemarks || 'No pickup — Call again',
           phoneCallRecord: call,
@@ -2113,7 +2311,73 @@ export function computeAllCallRemindersForUser(
     }
   }
 
+  const coveredTaskIds = new Set<string>();
+  for (const task of tasks) {
+    if (!task.productRecoveryDate) continue;
+    coveredTaskIds.add(task.id);
+    const isMine =
+      isAdmin ||
+      isTaskOwnedByUser(task, user) ||
+      task.assignedUserId === user.id;
+    if (!isMine) continue;
+    const ts = parseExpDateToTimestamp(task.productRecoveryDate);
+    const isDue = ts <= todayTs;
+    const formattedDate = formatPortalDate(task.productRecoveryDate);
+    items.push({
+      id: `rem-pr-task-${task.id}`,
+      type: 'product_recovery',
+      isDue,
+      customerName: task.name,
+      custId: task.custId?.trim() || '—',
+      username: task.username,
+      mobile: task.mobile,
+      plan: task.packagePlan,
+      callBy: task.callBy || 'Unassigned',
+      callByUserId: task.callByUserId,
+      scheduledDate: formattedDate,
+      reasonLabel: isDue
+        ? 'Ajke ei user er product open korte hobe'
+        : `Product Open Date: ${formattedDate}`,
+      reasonOrDetail: `Product Recovery Date: ${formattedDate} · Task List`,
+      taskRecord: task,
+    });
+  }
+
   for (const prod of products) {
+    if (prod.productRecoveryDate && isProductEquipmentAnyPending(prod)) {
+      if (!(prod.taskId && coveredTaskIds.has(prod.taskId))) {
+        const callerLabel = prod.assignedUserName || prod.openBy || prod.inputBy || '';
+        const isMine =
+          isAdmin ||
+          prod.assignedUserId === user.id ||
+          callerLabel.trim().toLowerCase() === userNameNorm;
+        if (isMine) {
+          const ts = parseExpDateToTimestamp(prod.productRecoveryDate);
+          const isDue = ts <= todayTs;
+          const formattedDate = formatPortalDate(prod.productRecoveryDate);
+          items.push({
+            id: `rem-pr-prod-${prod.id}`,
+            type: 'product_recovery',
+            isDue,
+            customerName: prod.userName,
+            custId: prod.custId?.trim() || '—',
+            username: prod.userId,
+            mobile: prod.mobileNumber,
+            plan: prod.plan,
+            callBy: callerLabel || 'Unassigned',
+            callByUserId: prod.assignedUserId,
+            scheduledDate: formattedDate,
+            productMonth: prod.month,
+            reasonLabel: isDue
+              ? 'Ajke ei user er product open korte hobe'
+              : `Product Open Date: ${formattedDate}`,
+            reasonOrDetail: `Product Recovery Date: ${formattedDate} · ${prod.month} Sheet`,
+            productRecord: prod,
+          });
+        }
+      }
+    }
+
     if (isTurnOffReason(prod.reasonForLeaving) && !prod.reconnectCallCompleted) {
       const callerLabel = prod.inputBy || prod.openBy || prod.assignedUserName || '';
       const isMine =
@@ -2126,11 +2390,14 @@ export function computeAllCallRemindersForUser(
         const isDueByDate = Boolean(
           prod.reconnectCallDate && parseExpDateToTimestamp(prod.reconnectCallDate) <= todayTs
         );
+        const reasonLabel =
+          prod.reasonForLeaving?.trim() || 'Turn Off (Reconnect)';
         items.push({
           id: `rem-to-${prod.id}`,
           type: 'turn_off',
           isDue: isDueByMonth || isDueByDate,
           customerName: prod.userName,
+          custId: prod.custId?.trim() || '—',
           username: prod.userId,
           mobile: prod.mobileNumber,
           plan: prod.plan,
@@ -2141,6 +2408,7 @@ export function computeAllCallRemindersForUser(
             : prod.reconnectMonth || prod.month,
           scheduledMonth: prod.reconnectMonth,
           productMonth: prod.month,
+          reasonLabel,
           reasonOrDetail:
             prod.remarks ||
             `Turn Off Reconnect (${prod.reconnectMonth || prod.month})`,
@@ -2162,11 +2430,14 @@ export function computeAllCallRemindersForUser(
         if (isEquipmentPending(prod.tj)) pendingList.push('TJ');
         if (isEquipmentPending(prod.adapter)) pendingList.push('Adapter');
         const ts = parseExpDateToTimestamp(prod.pendingFollowUpDate);
+        const reasonLabel =
+          prod.reasonForLeaving?.trim() || `Pending: ${pendingList.join(', ')}`;
         items.push({
           id: `rem-pp-${prod.id}`,
           type: 'pending_product',
           isDue: ts <= todayTs,
           customerName: prod.userName,
+          custId: prod.custId?.trim() || '—',
           username: prod.userId,
           mobile: prod.mobileNumber,
           plan: prod.plan,
@@ -2174,6 +2445,7 @@ export function computeAllCallRemindersForUser(
           scheduledDate: formatPortalDate(prod.pendingFollowUpDate),
           productMonth: prod.month,
           pendingEquipmentList: pendingList,
+          reasonLabel,
           reasonOrDetail:
             prod.pendingCallRemarks ||
             `Pending: ${pendingList.join(', ')} (${prod.month} sheet)`,
@@ -2187,6 +2459,82 @@ export function computeAllCallRemindersForUser(
     if (a.isDue !== b.isDue) return a.isDue ? -1 : 1;
     return parseExpDateToTimestamp(a.scheduledDate) - parseExpDateToTimestamp(b.scheduledDate);
   });
+}
+
+/**
+ * Formats Call Reminder details in the exact 4-field structure requested for notifications:
+ * Name, Cust ID, User Name, Reason
+ */
+export function formatReminderNotificationBody(fields: {
+  name: string;
+  custId?: string;
+  username: string;
+  reason: string;
+}): string {
+  const safeName = fields.name.trim() || '—';
+  const safeCustId = fields.custId?.trim() || '—';
+  const safeUsername = fields.username.trim() || '—';
+  const safeReason = fields.reason.trim() || 'Callback Reminder';
+  return [
+    `Name: ${safeName}`,
+    `Cust ID: ${safeCustId}`,
+    `User Name: ${safeUsername}`,
+    `Reason: ${safeReason}`,
+  ].join('\n');
+}
+
+export function partitionCallRemindersBySchedule(
+  reminders: UnifiedCallReminderItem[]
+): {
+  todayCalls: UnifiedCallReminderItem[];
+  upcomingCalls: UnifiedCallReminderItem[];
+} {
+  return {
+    todayCalls: reminders.filter((r) => r.isDue),
+    upcomingCalls: reminders.filter((r) => !r.isDue),
+  };
+}
+
+export function buildTaskAssignmentMessage(params: {
+  assignedUser: UserAccount;
+  assignedBy: string;
+  record: ProductCollectionRecord;
+  task?: TaskItem;
+}): TaskAssignmentMessage {
+  const { assignedUser, assignedBy, record, task } = params;
+  return {
+    id: `tmsg-${record.id}-${Date.now()}`,
+    recipientUserId: assignedUser.id,
+    recipientUserName: assignedUser.name,
+    assignedBy,
+    customerName: record.userName,
+    custId: record.custId || task?.custId || '—',
+    username: record.userId,
+    reason:
+      record.reasonForLeaving ||
+      task?.reasonForLeaving ||
+      task?.callReason ||
+      'Task Assigned',
+    targetMonth: record.month,
+    plan: record.plan,
+    mobileNumber: record.mobileNumber,
+    productId: record.id,
+    createdAt: new Date().toISOString(),
+    read: false,
+  };
+}
+
+export function isTaskAssignmentMessageForUser(
+  msg: Pick<TaskAssignmentMessage, 'recipientUserId' | 'recipientUserName'>,
+  user: UserAccount | undefined
+): boolean {
+  if (!user || !user.active) return false;
+  if (msg.recipientUserId && user.id) {
+    return msg.recipientUserId === user.id;
+  }
+  return (
+    msg.recipientUserName.trim().toLowerCase() === user.name.trim().toLowerCase()
+  );
 }
 
 /**
@@ -2320,6 +2668,58 @@ export function hasPermission(
   const role = roles.find((r) => r.id === user.roleId);
   if (!role) return false;
   return role.permissions.includes(permission);
+}
+
+export const NAV_TAB_ORDER: NavTab[] = [
+  'dashboard',
+  'phone_call',
+  'task_list',
+  'product_collection',
+  'pending_product',
+  'call_reminders',
+  'call_report',
+  'google_sheet_api',
+  'settings',
+];
+
+export const NAV_TAB_REQUIRED_PERMISSIONS: Record<NavTab, PermissionKey[]> = {
+  dashboard: ['view_dashboard'],
+  phone_call: ['view_phone_call', 'log_phone_call', 'add_phone_customer'],
+  task_list: ['view_task_list', 'add_task', 'manage_tasks'],
+  product_collection: [
+    'view_product_collection',
+    'add_product',
+    'edit_product',
+    'update_open_by',
+    'manage_month_locks',
+  ],
+  pending_product: ['view_pending_products', 'manage_pending_products'],
+  call_reminders: ['view_call_reminders', 'edit_call_reminders'],
+  call_report: ['view_call_report'],
+  google_sheet_api: ['sync_sheets'],
+  settings: ['view_settings', 'manage_categories', 'manage_roles', 'manage_month_locks'],
+};
+
+/**
+ * Determines whether the active user's role (or custom user permissions) grants access
+ * to show and open a specific navigation page.
+ */
+export function canUserAccessNavTab(
+  user: UserAccount | undefined,
+  roles: RoleDefinition[],
+  tab: NavTab
+): boolean {
+  if (!user || !user.active) return false;
+  const requiredAny = NAV_TAB_REQUIRED_PERMISSIONS[tab];
+  if (!requiredAny || requiredAny.length === 0) return true;
+  return requiredAny.some((perm) => hasPermission(user, roles, perm));
+}
+
+export function getAccessibleNavTabs(
+  user: UserAccount | undefined,
+  roles: RoleDefinition[]
+): NavTab[] {
+  return NAV_TAB_ORDER.filter((tab) => canUserAccessNavTab(user, roles, tab));
 }
 
 /**
@@ -2493,6 +2893,7 @@ export function mergeTaskIntoProductRecord(
 
   return {
     ...existing,
+    custId: task.custId || existing.custId,
     userName: task.name || existing.userName,
     userId: task.username || existing.userId,
     userAddress: task.address || existing.userAddress,
@@ -2503,10 +2904,16 @@ export function mergeTaskIntoProductRecord(
     openBy: assignedUser.name || existing.openBy,
     assignedUserId: assignedUser.id,
     assignedUserName: assignedUser.name,
+    assignedBy: inputBy,
+    assignedAt: new Date().toISOString(),
+    taskAlertPending: true,
     taskId: task.id,
     fromTaskAutoFilled: true,
     officeId: existing.officeId ?? task.officeId ?? resolvedOffice?.id,
     officeName: existing.officeName ?? task.officeName ?? resolvedOffice?.officeName,
+    productRecoveryDate:
+      (task.productRecoveryDate ? formatPortalDate(task.productRecoveryDate) : '') ||
+      existing.productRecoveryDate,
     ...(isTurnOff
       ? {
           reconnectMonth: task.reconnectMonth ?? existing.reconnectMonth,

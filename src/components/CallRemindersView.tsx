@@ -17,19 +17,23 @@ import {
   PhoneCallRecord,
   ProductCollectionRecord,
   RoleDefinition,
+  TaskItem,
   UserAccount,
 } from '../types/portal';
 import {
   CallReminderType,
+  UnifiedCallReminderItem,
   computeAllCallRemindersForUser,
   formatBangladeshMobile,
   hasPermission,
+  partitionCallRemindersBySchedule,
 } from '../utils/portalLogic';
 import { WebPushPermissionState } from '../utils/webPush';
 
 interface CallRemindersViewProps {
   phoneCalls: PhoneCallRecord[];
   products: ProductCollectionRecord[];
+  tasks?: TaskItem[];
   activeUser: UserAccount;
   roles: RoleDefinition[];
   officeRules: OfficeSequenceRule[];
@@ -42,6 +46,7 @@ interface CallRemindersViewProps {
   onCompleteTurnOffReconnect: (productId: string) => void;
   onJumpToReconnectRecord: (product: ProductCollectionRecord) => void;
   onCallPendingProduct: (product: ProductCollectionRecord) => void;
+  onJumpToTaskRecord?: (task: TaskItem) => void;
 }
 
 const TYPE_META: Record<
@@ -68,11 +73,17 @@ const TYPE_META: Record<
     badgeClass: 'bg-violet-100 text-violet-800',
     cardBorder: 'border-violet-200/80',
   },
+  product_recovery: {
+    label: 'Product Open / Recovery',
+    badgeClass: 'bg-teal-100 text-teal-800',
+    cardBorder: 'border-teal-200/80',
+  },
 };
 
 export const CallRemindersView: React.FC<CallRemindersViewProps> = ({
   phoneCalls,
   products,
+  tasks = [],
   activeUser,
   roles,
   officeRules,
@@ -85,6 +96,7 @@ export const CallRemindersView: React.FC<CallRemindersViewProps> = ({
   onCompleteTurnOffReconnect,
   onJumpToReconnectRecord,
   onCallPendingProduct,
+  onJumpToTaskRecord,
 }) => {
   const [typeFilter, setTypeFilter] = useState<'all' | CallReminderType>('all');
   const [dueFilter, setDueFilter] = useState<'all' | 'due' | 'upcoming'>('all');
@@ -100,9 +112,11 @@ export const CallRemindersView: React.FC<CallRemindersViewProps> = ({
         products,
         activeUser,
         roles,
-        officeRules
+        officeRules,
+        undefined,
+        tasks
       ),
-    [phoneCalls, products, activeUser, roles, officeRules]
+    [phoneCalls, products, tasks, activeUser, roles, officeRules]
   );
 
   const callerOwners = useMemo(() => {
@@ -129,6 +143,8 @@ export const CallRemindersView: React.FC<CallRemindersViewProps> = ({
       turn_off: allReminders.filter((r) => r.type === 'turn_off').length,
       pending_product: allReminders.filter((r) => r.type === 'pending_product')
         .length,
+      product_recovery: allReminders.filter((r) => r.type === 'product_recovery')
+        .length,
     };
   }, [allReminders]);
 
@@ -152,13 +168,20 @@ export const CallRemindersView: React.FC<CallRemindersViewProps> = ({
         if (!q) return true;
         return (
           r.customerName.toLowerCase().includes(q) ||
+          r.custId.toLowerCase().includes(q) ||
           r.username.toLowerCase().includes(q) ||
           r.mobile.toLowerCase().includes(q) ||
           r.callBy.toLowerCase().includes(q) ||
+          r.reasonLabel.toLowerCase().includes(q) ||
           r.reasonOrDetail.toLowerCase().includes(q)
         );
       });
   }, [allReminders, typeFilter, dueFilter, callerFilter, search]);
+
+  const { todayCalls, upcomingCalls } = useMemo(
+    () => partitionCallRemindersBySchedule(filteredReminders),
+    [filteredReminders]
+  );
 
   return (
     <div className="space-y-5">
@@ -219,7 +242,7 @@ export const CallRemindersView: React.FC<CallRemindersViewProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-slate-600 mt-0.5">
-              Browser push alerts fire automatically when Follow-Up Calls, No Response recalls, Turn Off reconnect dates, or Pending Product reminders become due.
+              Browser push alerts fire for both <strong className="text-slate-800">Today&apos;s Calls</strong> and <strong className="text-slate-800">Upcoming Scheduled Calls</strong> formatted with Name, Cust ID, User Name, and Reason.
             </p>
           </div>
         </div>
@@ -325,6 +348,10 @@ export const CallRemindersView: React.FC<CallRemindersViewProps> = ({
                   id: 'pending_product',
                   label: `Pending Product (${counts.pending_product})`,
                 },
+                {
+                  id: 'product_recovery',
+                  label: `Product Open (${counts.product_recovery})`,
+                },
               ] as const
             ).map((tab) => (
               <button
@@ -381,7 +408,7 @@ export const CallRemindersView: React.FC<CallRemindersViewProps> = ({
         </div>
       </div>
 
-      {/* Reminders List */}
+      {/* Reminders List — Separated into Today's Calls vs Upcoming Calls */}
       {filteredReminders.length === 0 ? (
         <div className="glass-panel rounded-2xl py-14 px-6 text-center">
           <div className="h-11 w-11 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto mb-3">
@@ -395,140 +422,244 @@ export const CallRemindersView: React.FC<CallRemindersViewProps> = ({
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          {filteredReminders.map((item) => {
-            const meta = TYPE_META[item.type];
-            return (
-              <article
-                key={item.id}
-                className={`glass-panel rounded-2xl p-4 border ${meta.cardBorder} flex flex-col justify-between gap-3`}
-              >
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${meta.badgeClass}`}
-                      >
-                        {meta.label}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          item.isDue
-                            ? 'bg-rose-600 text-white'
-                            : 'bg-slate-100 text-slate-600'
-                        }`}
-                      >
-                        {item.isDue ? 'Due Now' : 'Upcoming'}
-                      </span>
-                      {item.productMonth && (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-50 text-[#0071e3]">
-                          {item.productMonth} Sheet
-                        </span>
-                      )}
-                    </div>
-
-                    <span className="text-[11px] font-mono text-slate-500 inline-flex items-center gap-1">
-                      <CalendarClock className="w-3.5 h-3.5 text-slate-400" />
-                      {item.scheduledDate || 'Scheduled'}
-                    </span>
-                  </div>
-
+        <div className="space-y-6">
+          {(
+            [
+              {
+                key: 'today',
+                title: "Today's Calls (Call Today)",
+                subtitle: 'Due today or awaiting callback immediately',
+                badgeTone: 'bg-rose-600 text-white',
+                items: todayCalls,
+              },
+              {
+                key: 'upcoming',
+                title: 'Upcoming Scheduled Calls',
+                subtitle: 'Scheduled for upcoming dates',
+                badgeTone: 'bg-[#0071e3] text-white',
+                items: upcomingCalls,
+              },
+            ] as {
+              key: string;
+              title: string;
+              subtitle: string;
+              badgeTone: string;
+              items: UnifiedCallReminderItem[];
+            }[]
+          )
+            .filter((group) => group.items.length > 0)
+            .map((group) => (
+              <section key={group.key} className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1">
                   <div>
-                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <h3 className="font-display text-sm font-bold text-slate-900">
-                        {item.customerName}
-                      </h3>
-                      <span className="font-mono text-[11px] text-slate-500">
-                        @{item.username}
+                    <h2 className="font-display text-sm font-bold text-slate-900 flex items-center gap-2">
+                      <span>{group.title}</span>
+                      <span
+                        className={`text-[11px] font-mono px-2 py-0.5 rounded-full ${group.badgeTone}`}
+                      >
+                        {group.items.length}
                       </span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-slate-600">
-                      <span className="inline-flex items-center gap-1 font-mono font-semibold text-slate-800">
-                        <Phone className="w-3 h-3 text-[#0071e3]" />
-                        {formatBangladeshMobile(item.mobile) || 'No Mobile'}
-                      </span>
-                      <span>·</span>
-                      <span>{item.plan || 'Unspecified Plan'}</span>
-                    </div>
-                  </div>
-
-                  <div className="rounded-xl bg-white/75 border border-slate-200/70 px-3 py-2 text-xs text-slate-700">
-                    {item.reasonOrDetail}
+                    </h2>
+                    <p className="text-[11px] text-slate-500">{group.subtitle}</p>
                   </div>
                 </div>
 
-                <div className="pt-2 border-t border-slate-200/60 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600">
-                    {item.type === 'no_response' ? (
-                      <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
-                    ) : item.type === 'pending_product' ? (
-                      <Package className="w-3.5 h-3.5 text-violet-600" />
-                    ) : (
-                      <User className="w-3.5 h-3.5 text-[#0071e3]" />
-                    )}
-                    Call By: <strong className="text-slate-900">{item.callBy}</strong>
-                  </span>
-
-                  <div className="flex items-center gap-1.5">
-                    {item.type === 'follow_up' && item.phoneCallRecord && (
-                      <button
-                        type="button"
-                        onClick={() => onCallSubscriberNow(item.phoneCallRecord!)}
-                        className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white bg-rose-600 hover:bg-rose-700 inline-flex items-center gap-1 cursor-pointer"
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {group.items.map((item) => {
+                    const meta = TYPE_META[item.type];
+                    return (
+                      <article
+                        key={item.id}
+                        className={`glass-panel rounded-2xl p-4 border ${meta.cardBorder} flex flex-col justify-between gap-3`}
                       >
-                        <PhoneCall className="w-3.5 h-3.5" />
-                        Call Now
-                      </button>
-                    )}
+                        <div className="space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${meta.badgeClass}`}
+                              >
+                                {meta.label}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  item.isDue
+                                    ? 'bg-rose-600 text-white'
+                                    : 'bg-blue-50 text-[#0071e3] border border-blue-200/80'
+                                }`}
+                              >
+                                {item.isDue ? 'Call Today' : 'Upcoming'}
+                              </span>
+                              {item.productMonth && (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-50 text-[#0071e3]">
+                                  {item.productMonth} Sheet
+                                </span>
+                              )}
+                            </div>
 
-                    {item.type === 'no_response' && item.phoneCallRecord && (
-                      <button
-                        type="button"
-                        onClick={() => onCallSubscriberNow(item.phoneCallRecord!)}
-                        className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white bg-amber-600 hover:bg-amber-700 inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        Call Again
-                      </button>
-                    )}
+                            <span className="text-[11px] font-mono text-slate-500 inline-flex items-center gap-1">
+                              <CalendarClock className="w-3.5 h-3.5 text-slate-400" />
+                              {item.scheduledDate || 'Scheduled'}
+                            </span>
+                          </div>
 
-                    {item.type === 'turn_off' && item.productRecord && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => onJumpToReconnectRecord(item.productRecord!)}
-                          className="px-2.5 py-1.5 rounded-xl text-[11px] font-semibold text-slate-700 bg-white border border-blue-200 hover:bg-blue-50 cursor-pointer"
-                        >
-                          Open Row
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onCompleteTurnOffReconnect(item.productRecord!.id)
-                          }
-                          className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Mark Called
-                        </button>
-                      </>
-                    )}
+                          {/* Structured 4-Field Notification Card Layout */}
+                          <div className="rounded-xl bg-white/85 border border-slate-200/80 p-3 grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+                            <div className="min-w-0">
+                              <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                Name
+                              </span>
+                              <span className="font-display font-bold text-slate-900 truncate block">
+                                {item.customerName}
+                              </span>
+                            </div>
+                            <div className="min-w-0">
+                              <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                Cust ID
+                              </span>
+                              <span className="font-mono font-semibold text-slate-800 truncate block">
+                                {item.custId || '—'}
+                              </span>
+                            </div>
+                            <div className="min-w-0">
+                              <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                User Name
+                              </span>
+                              <span className="font-mono text-slate-700 truncate block">
+                                {item.username}
+                              </span>
+                            </div>
+                            <div className="min-w-0">
+                              <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                Reason
+                              </span>
+                              <span className="font-semibold text-[#0071e3] truncate block">
+                                {item.reasonLabel}
+                              </span>
+                            </div>
+                          </div>
 
-                    {item.type === 'pending_product' && item.productRecord && (
-                      <button
-                        type="button"
-                        onClick={() => onCallPendingProduct(item.productRecord!)}
-                        className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white bg-violet-600 hover:bg-violet-700 inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <PhoneCall className="w-3.5 h-3.5" />
-                        Call Again
-                      </button>
-                    )}
-                  </div>
+                          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 px-0.5">
+                            <span className="inline-flex items-center gap-1 font-mono font-semibold text-slate-800">
+                              <Phone className="w-3 h-3 text-[#0071e3]" />
+                              {formatBangladeshMobile(item.mobile) || 'No Mobile'}
+                            </span>
+                            <span>·</span>
+                            <span>{item.plan || 'Unspecified Plan'}</span>
+                          </div>
+
+                          {item.reasonOrDetail &&
+                            item.reasonOrDetail !== item.reasonLabel && (
+                              <div className="rounded-xl bg-slate-50/80 border border-slate-200/60 px-3 py-2 text-[11px] text-slate-600">
+                                {item.reasonOrDetail}
+                              </div>
+                            )}
+                        </div>
+
+                        <div className="pt-2 border-t border-slate-200/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600">
+                            {item.type === 'no_response' ? (
+                              <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
+                            ) : item.type === 'pending_product' ? (
+                              <Package className="w-3.5 h-3.5 text-violet-600" />
+                            ) : (
+                              <User className="w-3.5 h-3.5 text-[#0071e3]" />
+                            )}
+                            Call By: <strong className="text-slate-900">{item.callBy}</strong>
+                          </span>
+
+                          <div className="flex items-center gap-1.5">
+                            {!hasPermission(activeUser, roles, 'edit_call_reminders') ? (
+                              <span className="text-[11px] font-medium text-slate-400">
+                                View only
+                              </span>
+                            ) : (
+                              <>
+                                {item.type === 'follow_up' && item.phoneCallRecord && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onCallSubscriberNow(item.phoneCallRecord!)}
+                                    className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white bg-rose-600 hover:bg-rose-700 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <PhoneCall className="w-3.5 h-3.5" />
+                                    Call Now
+                                  </button>
+                                )}
+
+                                {item.type === 'no_response' && item.phoneCallRecord && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onCallSubscriberNow(item.phoneCallRecord!)}
+                                    className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white bg-amber-600 hover:bg-amber-700 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    Call Again
+                                  </button>
+                                )}
+
+                                {item.type === 'turn_off' && item.productRecord && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => onJumpToReconnectRecord(item.productRecord!)}
+                                      className="px-2.5 py-1.5 rounded-xl text-[11px] font-semibold text-slate-700 bg-white border border-blue-200 hover:bg-blue-50 cursor-pointer"
+                                    >
+                                      Open Row
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onCompleteTurnOffReconnect(item.productRecord!.id)
+                                      }
+                                      className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      Mark Called
+                                    </button>
+                                  </>
+                                )}
+
+                                {item.type === 'pending_product' && item.productRecord && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onCallPendingProduct(item.productRecord!)}
+                                    className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white bg-violet-600 hover:bg-violet-700 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <PhoneCall className="w-3.5 h-3.5" />
+                                    Call Again
+                                  </button>
+                                )}
+
+                                {item.type === 'product_recovery' && item.taskRecord && onJumpToTaskRecord && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onJumpToTaskRecord(item.taskRecord!)}
+                                    className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white bg-teal-600 hover:bg-teal-700 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Package className="w-3.5 h-3.5" />
+                                    Open Task
+                                  </button>
+                                )}
+
+                                {item.type === 'product_recovery' && !item.taskRecord && item.productRecord && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onJumpToReconnectRecord(item.productRecord!)}
+                                    className="px-3 py-1.5 rounded-xl text-[11px] font-semibold text-white bg-teal-600 hover:bg-teal-700 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Package className="w-3.5 h-3.5" />
+                                    Open Collection
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
                 </div>
-              </article>
-            );
-          })}
+              </section>
+            ))}
         </div>
       )}
     </div>

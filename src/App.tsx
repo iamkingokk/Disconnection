@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BellRing, X } from 'lucide-react';
+import { BellRing, Check, ClipboardList, PackageCheck, X } from 'lucide-react';
 import {
   ALL_PERMISSIONS,
   AppsScriptConnection,
@@ -10,11 +10,13 @@ import {
   MonthLockSetting,
   NavTab,
   OfficeSequenceRule,
+  PermissionKey,
   PhoneCallRecord,
   PhoneCallStatus,
   ProductCollectionRecord,
   RoleDefinition,
   SystemCategories,
+  TaskAssignmentMessage,
   TaskItem,
   UserAccount,
 } from './types/portal';
@@ -32,16 +34,23 @@ import {
 } from './data/seedData';
 import {
   ParsedProductCollectionUpload,
+  UnifiedCallReminderItem,
   applyDuplicatePatchToProductRecord,
+  buildManualTaskRecord,
   buildProductRecordFromTask,
+  buildTaskAssignmentMessage,
   buildTaskFromPhoneCall,
+  canUserAccessNavTab,
   canUserControlProductRecord,
   computeActiveAlertsForUser,
+  computeAllCallRemindersForUser,
   createDefaultMonthLocks,
   evaluateMarkDoneForReason,
   findProductUsernameDuplicates,
   formatBangladeshMobile,
   formatPortalDate,
+  formatReminderNotificationBody,
+  getAccessibleNavTabs,
   getMonthKeyFromDate,
   getNextSerialNumber,
   getVisibleTasksForUser,
@@ -49,6 +58,7 @@ import {
   isFollowUpReason,
   isNoResponseReason,
   isProductEquipmentAnyPending,
+  isTaskAssignmentMessageForUser,
   isTurnOffReason,
   isValidAppsScriptUrl,
   mergeProductIntoExisting,
@@ -61,17 +71,26 @@ import {
   sendBrowserWebPush,
 } from './utils/webPush';
 import {
+  fetchAuthSession,
+  logoutAuthSession,
+} from './services/authApi';
+import {
+  fetchServerGasConfig,
   initializeMonthlySheets,
   pullAllRecordsFromSheet,
   syncAllRecordsToSheet,
   syncCallLogToSheet,
+  syncCategoriesToSheet,
   syncPhoneCallRecordToSheet,
   syncProductRecordToSheet,
   syncTaskRecordToSheet,
+  syncUsersAndRolesToSheet,
   testAppsScriptConnection,
   upsertPhoneCallsBatch,
   upsertProductsBatch,
 } from './services/appsScriptApi';
+import { LoginView } from './components/LoginView';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { SideNav } from './components/SideNav';
 import { DashboardView } from './components/DashboardView';
 import { ProductCollectionView } from './components/ProductCollectionView';
@@ -89,6 +108,7 @@ import {
   ProductDuplicateConflictItem,
   ProductDuplicateModal,
 } from './components/ProductDuplicateModal';
+import { ProfileCredentialsModal } from './components/ProfileCredentialsModal';
 
 type PendingProductConflict = ProductDuplicateConflictItem & {
   taskPayload?: {
@@ -102,12 +122,14 @@ type PendingProductConflict = ProductDuplicateConflictItem & {
 };
 
 const STORAGE_KEY = 'fiberflow_portal_state_v4';
+const GAS_URL_BACKUP_KEY = 'speednet_gas_url_v1';
 
 interface PersistedState {
   products: ProductCollectionRecord[];
   phoneCalls: PhoneCallRecord[];
   tasks: TaskItem[];
   callLogs: CallLogEntry[];
+  taskMessages: TaskAssignmentMessage[];
   monthLocks: Record<MonthKey, MonthLockSetting>;
   officeRules: OfficeSequenceRule[];
   webPushEnabled: boolean;
@@ -117,6 +139,8 @@ interface PersistedState {
   activeUserId: string;
   connections: AppsScriptConnection[];
   mockDataPurged?: boolean;
+  callRemindersPermMigrated?: boolean;
+  pageCrudPermsMigrated?: boolean;
 }
 
 const LEGACY_MOCK_PRODUCT_IDS = new Set([
@@ -237,20 +261,75 @@ function loadInitialState(): PersistedState {
           )
         : rawCallLogs;
 
+      const needsCallRemindersMigration = !parsed.callRemindersPermMigrated;
+      const needsPageCrudMigration = !parsed.pageCrudPermsMigrated;
+      const migratePermissionList = (rawPerms: PermissionKey[]): PermissionKey[] => {
+        const set = new Set<PermissionKey>(
+          rawPerms.filter((p) => (p as string) !== 'delete_product')
+        );
+        if (needsPageCrudMigration) {
+          if (set.has('log_phone_call') || set.has('add_phone_customer')) {
+            set.add('view_phone_call');
+          }
+          if (set.has('manage_tasks')) {
+            set.add('view_task_list');
+            set.add('add_task');
+          }
+          if (
+            set.has('add_product') ||
+            set.has('edit_product') ||
+            set.has('update_open_by') ||
+            set.has('manage_month_locks')
+          ) {
+            set.add('view_product_collection');
+          }
+          if (set.has('manage_pending_products')) {
+            set.add('view_pending_products');
+          }
+          if (set.has('view_call_reminders')) {
+            set.add('edit_call_reminders');
+          }
+          if (
+            set.has('manage_categories') ||
+            set.has('manage_roles') ||
+            set.has('manage_month_locks')
+          ) {
+            set.add('view_settings');
+          }
+        }
+        return Array.from(set);
+      };
+
       const loadedUsers =
         Array.isArray(parsed.users) && parsed.users.length > 0
           ? parsed.users.map((u) => {
               const { assignedOfficeId: _removed, ...rest } = u;
-              return { ...rest, department: sanitizeDept(rest.department) };
+              return {
+                ...rest,
+                department: sanitizeDept(rest.department),
+                ...(Array.isArray(rest.customPermissions)
+                  ? { customPermissions: migratePermissionList(rest.customPermissions) }
+                  : {}),
+              };
             })
           : DEFAULT_USERS;
+
       const loadedRoles =
         Array.isArray(parsed.roles) && parsed.roles.length > 0
-          ? parsed.roles.map((r) =>
-              r.id === 'role-super-admin'
-                ? { ...r, permissions: ALL_PERMISSIONS.map((p) => p.key) }
-                : r
-            )
+          ? parsed.roles.map((r) => {
+              if (r.id === 'role-super-admin') {
+                return { ...r, permissions: ALL_PERMISSIONS.map((p) => p.key) };
+              }
+              const basePerms = migratePermissionList(r.permissions);
+              if (
+                needsCallRemindersMigration &&
+                (r.id === 'role-ops-manager' || r.id === 'role-call-agent') &&
+                !basePerms.includes('view_call_reminders')
+              ) {
+                basePerms.push('view_call_reminders', 'edit_call_reminders');
+              }
+              return { ...r, permissions: Array.from(new Set(basePerms)) };
+            })
           : DEFAULT_ROLES;
       return {
         products: loadedProducts,
@@ -273,10 +352,31 @@ function loadInitialState(): PersistedState {
           : DEFAULT_CATEGORIES,
         roles: loadedRoles,
         users: loadedUsers,
+        taskMessages: Array.isArray(parsed.taskMessages) ? parsed.taskMessages : [],
         activeUserId: parsed.activeUserId || DEFAULT_USERS[0].id,
         connections: (() => {
+          const backupUrl = (() => {
+            try {
+              const saved = localStorage.getItem(GAS_URL_BACKUP_KEY)?.trim() ?? '';
+              return isValidAppsScriptUrl(saved) ? saved : '';
+            } catch {
+              return '';
+            }
+          })();
+          const fallbackUrl =
+            backupUrl || DEFAULT_CONNECTIONS[0]?.webAppUrl || '';
+
           if (!Array.isArray(parsed.connections) || parsed.connections.length === 0) {
-            return DEFAULT_CONNECTIONS;
+            return fallbackUrl
+              ? [
+                  {
+                    ...DEFAULT_CONNECTIONS[0],
+                    webAppUrl: fallbackUrl,
+                    status: 'connected' as const,
+                    autoSync: true,
+                  },
+                ]
+              : DEFAULT_CONNECTIONS;
           }
           const isLegacyMultiDefaults = parsed.connections.every(
             (c) =>
@@ -289,26 +389,33 @@ function loadInitialState(): PersistedState {
               parsed.connections.find(
                 (c) => c.status === 'connected' && c.webAppUrl?.trim()
               ) ?? parsed.connections.find((c) => c.webAppUrl?.trim());
-            if (!configured) {
+            const resolvedUrl = configured?.webAppUrl?.trim() || fallbackUrl;
+            if (!resolvedUrl) {
               return DEFAULT_CONNECTIONS;
             }
             return [
               {
                 ...DEFAULT_CONNECTIONS[0],
-                webAppUrl: configured.webAppUrl.trim(),
-                status: configured.status,
-                lastSyncedAt: configured.lastSyncedAt,
-                lastMessage: configured.lastMessage,
-                autoSync: configured.autoSync,
+                webAppUrl: resolvedUrl,
+                status: configured?.status ?? 'connected',
+                lastSyncedAt: configured?.lastSyncedAt,
+                lastMessage: configured?.lastMessage,
+                autoSync: configured?.autoSync ?? true,
               },
             ];
           }
           if (parsed.connections.length === 1) {
             const single = parsed.connections[0];
+            const resolvedUrl = single.webAppUrl?.trim() || fallbackUrl;
             return [
               {
                 ...DEFAULT_CONNECTIONS[0],
                 ...single,
+                webAppUrl: resolvedUrl,
+                status:
+                  single.webAppUrl?.trim() || !resolvedUrl
+                    ? single.status
+                    : ('connected' as const),
                 target: 'unified',
               },
             ];
@@ -316,16 +423,38 @@ function loadInitialState(): PersistedState {
           return parsed.connections;
         })(),
         mockDataPurged: true,
+        callRemindersPermMigrated: true,
+        pageCrudPermsMigrated: true,
       };
     }
   } catch {
     // Fallback to clean empty live state if storage is unavailable or corrupted
   }
+  const initialBackupUrl = (() => {
+    try {
+      const saved = localStorage.getItem(GAS_URL_BACKUP_KEY)?.trim() ?? '';
+      return isValidAppsScriptUrl(saved) ? saved : '';
+    } catch {
+      return '';
+    }
+  })();
+  const initialConnections =
+    !DEFAULT_CONNECTIONS[0].webAppUrl && initialBackupUrl
+      ? [
+          {
+            ...DEFAULT_CONNECTIONS[0],
+            webAppUrl: initialBackupUrl,
+            status: 'connected' as const,
+            autoSync: true,
+          },
+        ]
+      : DEFAULT_CONNECTIONS;
   return {
     products: [],
     phoneCalls: [],
     tasks: [],
     callLogs: [],
+    taskMessages: [],
     monthLocks: DEFAULT_MONTH_LOCKS,
     officeRules: DEFAULT_OFFICE_SEQUENCES,
     webPushEnabled: true,
@@ -333,13 +462,18 @@ function loadInitialState(): PersistedState {
     roles: DEFAULT_ROLES,
     users: DEFAULT_USERS,
     activeUserId: DEFAULT_USERS[0].id,
-    connections: DEFAULT_CONNECTIONS,
+    connections: initialConnections,
     mockDataPurged: true,
+    callRemindersPermMigrated: true,
+    pageCrudPermsMigrated: true,
   };
 }
 
 export default function App() {
   const [state, setState] = useState<PersistedState>(loadInitialState);
+  const [authStatus, setAuthStatus] = useState<
+    'checking' | 'authenticated' | 'unauthenticated'
+  >('checking');
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [selectedMonth, setSelectedMonth] = useState<MonthKey | 'All'>(() =>
     getMonthKeyFromDate()
@@ -356,6 +490,9 @@ export default function App() {
   const [externalPendingProductId, setExternalPendingProductId] = useState<string | null>(
     null
   );
+  const [externalFocusTaskId, setExternalFocusTaskId] = useState<string | null>(
+    null
+  );
   const [productConflictQueue, setProductConflictQueue] = useState<
     PendingProductConflict[]
   >([]);
@@ -364,15 +501,232 @@ export default function App() {
   const [liveToast, setLiveToast] = useState<{ title: string; detail: string } | null>(
     null
   );
+  const [dismissedRecoveryAlertIds, setDismissedRecoveryAlertIds] = useState<string[]>([]);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [serverEnvGasUrl, setServerEnvGasUrl] = useState<string>('');
   const pushedReminderKeysRef = useRef<Set<string>>(new Set());
+  const pushedTaskMsgKeysRef = useRef<Set<string>>(new Set());
+  const usersRef = useRef<UserAccount[]>(state.users);
+  usersRef.current = state.users;
+  const initialConnsRef = useRef<AppsScriptConnection[]>(state.connections);
 
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      const primaryUrl = state.connections[0]?.webAppUrl?.trim() ?? '';
+      if (isValidAppsScriptUrl(primaryUrl)) {
+        localStorage.setItem(GAS_URL_BACKUP_KEY, primaryUrl);
+      }
     } catch {
       // Ignore storage quota exceptions
     }
   }, [state]);
+
+  // Discover permanent Vercel APPS_SCRIPT_URL env config & silently sync sheet on boot
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const serverCfg = await fetchServerGasConfig();
+      if (cancelled) return;
+
+      const validServerUrl =
+        serverCfg.configured && isValidAppsScriptUrl(serverCfg.webAppUrl)
+          ? serverCfg.webAppUrl
+          : '';
+      if (validServerUrl) {
+        setServerEnvGasUrl(validServerUrl);
+      }
+
+      const localConn = initialConnsRef.current[0];
+      const localValidUrl =
+        localConn && isValidAppsScriptUrl(localConn.webAppUrl)
+          ? localConn.webAppUrl.trim()
+          : '';
+      const effectiveUrl = localValidUrl || validServerUrl;
+
+      if (!effectiveUrl) return;
+
+      if (!localValidUrl && validServerUrl) {
+        setState((prev) => ({
+          ...prev,
+          connections: prev.connections.map((c, idx) =>
+            idx === 0 && !c.webAppUrl?.trim()
+              ? {
+                  ...c,
+                  webAppUrl: validServerUrl,
+                  status: 'connected',
+                  autoSync: true,
+                  lastMessage: 'Auto-connected via Vercel environment configuration.',
+                }
+              : c
+          ),
+        }));
+      }
+
+      const pullRes = await pullAllRecordsFromSheet({
+        ...DEFAULT_CONNECTIONS[0],
+        ...(localConn ?? {}),
+        webAppUrl: effectiveUrl,
+        target: 'unified',
+      });
+      if (cancelled || !pullRes.ok || !pullRes.data) return;
+
+      const remote = pullRes.data;
+      setState((prev) => {
+        const localOpEmpty =
+          prev.products.length === 0 &&
+          prev.phoneCalls.length === 0 &&
+          prev.tasks.length === 0;
+
+        const nextRoles =
+          remote.roles && remote.roles.length > 0
+            ? remote.roles.map((r) =>
+                r.id === 'role-super-admin'
+                  ? { ...r, permissions: ALL_PERMISSIONS.map((p) => p.key) }
+                  : {
+                      ...r,
+                      permissions: r.permissions.filter(
+                        (p) => (p as string) !== 'delete_product'
+                      ),
+                    }
+              )
+            : prev.roles;
+
+        const nextUsers =
+          remote.users && remote.users.length > 0
+            ? remote.users.map((u) => {
+                const localMatch = prev.users.find((lu) => lu.id === u.id);
+                return {
+                  ...u,
+                  passwordHash: u.passwordHash || localMatch?.passwordHash,
+                  ...(Array.isArray(u.customPermissions)
+                    ? {
+                        customPermissions: u.customPermissions.filter(
+                          (p) => (p as string) !== 'delete_product'
+                        ),
+                      }
+                    : {}),
+                };
+              })
+            : prev.users;
+
+        const nextCats = remote.categories
+          ? {
+              plans:
+                Array.isArray(remote.categories.plans) &&
+                remote.categories.plans.length > 0
+                  ? remote.categories.plans
+                  : prev.categories.plans,
+              reasonsForLeaving:
+                Array.isArray(remote.categories.reasonsForLeaving) &&
+                remote.categories.reasonsForLeaving.length > 0
+                  ? remote.categories.reasonsForLeaving
+                  : prev.categories.reasonsForLeaving,
+              lineCategories:
+                Array.isArray(remote.categories.lineCategories) &&
+                remote.categories.lineCategories.length > 0
+                  ? remote.categories.lineCategories
+                  : prev.categories.lineCategories,
+              openByStaff:
+                Array.isArray(remote.categories.openByStaff) &&
+                remote.categories.openByStaff.length > 0
+                  ? remote.categories.openByStaff
+                  : prev.categories.openByStaff,
+              callReasons:
+                Array.isArray(remote.categories.callReasons) &&
+                remote.categories.callReasons.length > 0
+                  ? remote.categories.callReasons
+                  : prev.categories.callReasons,
+              equipmentStatuses:
+                Array.isArray(remote.categories.equipmentStatuses) &&
+                remote.categories.equipmentStatuses.length > 0
+                  ? remote.categories.equipmentStatuses
+                  : prev.categories.equipmentStatuses,
+              callReasonRules: {
+                ...(prev.categories.callReasonRules ?? {}),
+                ...(remote.categories.callReasonRules ?? {}),
+              },
+            }
+          : prev.categories;
+
+        return {
+          ...prev,
+          roles: nextRoles,
+          users: nextUsers,
+          categories: nextCats,
+          products:
+            localOpEmpty && remote.products && remote.products.length > 0
+              ? remote.products
+              : prev.products,
+          phoneCalls:
+            localOpEmpty && remote.phoneCalls && remote.phoneCalls.length > 0
+              ? remote.phoneCalls
+              : prev.phoneCalls,
+          tasks:
+            localOpEmpty && remote.tasks && remote.tasks.length > 0
+              ? remote.tasks
+              : prev.tasks,
+          callLogs:
+            localOpEmpty && remote.callLogs && remote.callLogs.length > 0
+              ? remote.callLogs
+              : prev.callLogs,
+          connections: prev.connections.map((c, idx) =>
+            idx === 0
+              ? {
+                  ...c,
+                  webAppUrl: c.webAppUrl?.trim() || effectiveUrl,
+                  status: 'connected',
+                  lastSyncedAt: new Date().toISOString(),
+                  lastMessage: validServerUrl
+                    ? 'Auto-connected & synced with Google Sheet (Vercel Env).'
+                    : 'Auto-synced with Google Sheet.',
+                }
+              : c
+          ),
+        };
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Verify signed HttpOnly session cookie on initial load / browser refresh
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const res = await fetchAuthSession();
+      if (cancelled) return;
+      if (res.ok && res.authenticated && res.session?.userId) {
+        const matched = usersRef.current.find(
+          (u) => u.id === res.session?.userId && u.active
+        );
+        if (matched) {
+          setState((prev) =>
+            prev.activeUserId === matched.id
+              ? prev
+              : { ...prev, activeUserId: matched.id }
+          );
+          setAuthStatus('authenticated');
+          return;
+        }
+      }
+      setAuthStatus('unauthenticated');
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Automatically close session if active operator account is deactivated or removed
+  useEffect(() => {
+    if (authStatus !== 'authenticated') return;
+    const exactUser = state.users.find((u) => u.id === state.activeUserId);
+    if (!exactUser || !exactUser.active) {
+      void logoutAuthSession();
+      setAuthStatus('unauthenticated');
+    }
+  }, [authStatus, state.users, state.activeUserId]);
 
   const activeUser = useMemo(
     () => state.users.find((u) => u.id === state.activeUserId) ?? state.users[0],
@@ -402,10 +756,77 @@ export default function App() {
         state.products,
         activeUser,
         state.roles,
-        state.officeRules
+        state.officeRules,
+        undefined,
+        state.tasks
       ),
-    [state.phoneCalls, state.products, activeUser, state.roles, state.officeRules]
+    [state.phoneCalls, state.products, activeUser, state.roles, state.officeRules, state.tasks]
   );
+
+  const allReminders = useMemo(
+    () =>
+      authStatus === 'authenticated'
+        ? computeAllCallRemindersForUser(
+            state.phoneCalls,
+            state.products,
+            activeUser,
+            state.roles,
+            state.officeRules,
+            undefined,
+            state.tasks
+          )
+        : [],
+    [
+      authStatus,
+      state.phoneCalls,
+      state.products,
+      state.tasks,
+      activeUser,
+      state.roles,
+      state.officeRules,
+    ]
+  );
+
+  // Merge local unread TaskAssignmentMessages + sheet-pulled taskAlertPending rows for active user
+  const unreadTaskMessagesForActiveUser = useMemo<TaskAssignmentMessage[]>(() => {
+    if (authStatus !== 'authenticated' || !activeUser?.active) return [];
+    const directMessages = (state.taskMessages ?? []).filter(
+      (m) => !m.read && isTaskAssignmentMessageForUser(m, activeUser)
+    );
+    const coveredProductIds = new Set(
+      (state.taskMessages ?? []).map((m) => m.productId)
+    );
+    const activeNameLower = activeUser.name.trim().toLowerCase();
+
+    const pulledPendingMessages: TaskAssignmentMessage[] = [];
+    for (const prod of state.products) {
+      if (!prod.fromTaskAutoFilled || !prod.taskAlertPending) continue;
+      if (coveredProductIds.has(prod.id)) continue;
+      const matchesAssignee = prod.assignedUserId
+        ? prod.assignedUserId === activeUser.id
+        : (prod.assignedUserName || prod.openBy || '').trim().toLowerCase() ===
+          activeNameLower;
+      if (!matchesAssignee) continue;
+      pulledPendingMessages.push({
+        id: `tmsg-prod-${prod.id}`,
+        recipientUserId: prod.assignedUserId || activeUser.id,
+        recipientUserName: prod.assignedUserName || prod.openBy || activeUser.name,
+        assignedBy: prod.assignedBy || prod.inputBy || 'Operations',
+        customerName: prod.userName,
+        custId: prod.custId || '—',
+        username: prod.userId,
+        reason: prod.reasonForLeaving || 'Task Assigned',
+        targetMonth: prod.month,
+        plan: prod.plan,
+        mobileNumber: prod.mobileNumber,
+        productId: prod.id,
+        createdAt: prod.assignedAt || prod.updatedAt,
+        read: false,
+      });
+    }
+
+    return [...directMessages, ...pulledPendingMessages];
+  }, [authStatus, activeUser, state.taskMessages, state.products]);
 
   const connectedSheetsCount = useMemo(
     () => state.connections.filter((c) => c.status === 'connected').length,
@@ -415,6 +836,40 @@ export default function App() {
   const can = useCallback(
     (perm: Parameters<typeof hasPermission>[2]) =>
       hasPermission(activeUser, state.roles, perm),
+    [activeUser, state.roles]
+  );
+
+  const accessibleTabs = useMemo(
+    () => getAccessibleNavTabs(activeUser, state.roles),
+    [activeUser, state.roles]
+  );
+
+  const canAccessTab = useCallback(
+    (tab: NavTab) => canUserAccessNavTab(activeUser, state.roles, tab),
+    [activeUser, state.roles]
+  );
+
+  // Ensure activeTab automatically switches to an allowed page when switching roles/users or updating permissions
+  useEffect(() => {
+    if (accessibleTabs.length > 0 && !accessibleTabs.includes(activeTab)) {
+      setActiveTab(accessibleTabs[0]);
+    }
+  }, [accessibleTabs, activeTab]);
+
+  const navigateToTab = useCallback(
+    (targetTab: NavTab, customBlockedMessage?: string) => {
+      if (!canUserAccessNavTab(activeUser, state.roles, targetTab)) {
+        setLiveToast({
+          title: 'Page Restricted for Your Role',
+          detail:
+            customBlockedMessage ??
+            'Your assigned role does not have permission to open this page.',
+        });
+        return false;
+      }
+      setActiveTab(targetTab);
+      return true;
+    },
     [activeUser, state.roles]
   );
 
@@ -431,63 +886,89 @@ export default function App() {
     [state.webPushEnabled]
   );
 
-  // Fire Web-Based Push Notifications strictly for due Call Reminders (deduplicated per day)
+  // Fire Web-Based Push Notifications for Today's Due Calls & Upcoming Scheduled Calls
+  // Strictly formatted with: Name, Cust ID, User Name, Reason
   useEffect(() => {
-    if (!state.webPushEnabled || getWebPushPermission() !== 'granted') return;
-    const todayKey = new Date().toISOString().slice(0, 10);
+    if (
+      authStatus !== 'authenticated' ||
+      !state.webPushEnabled ||
+      getWebPushPermission() !== 'granted'
+    ) {
+      return;
+    }
+    const nowLocal = new Date();
+    const todayKey = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(
+      2,
+      '0'
+    )}-${String(nowLocal.getDate()).padStart(2, '0')}`;
+    const typeLabelMap: Record<UnifiedCallReminderItem['type'], string> = {
+      follow_up: 'Follow-Up Call',
+      no_response: 'No Response Recall',
+      turn_off: 'Turn Off Reconnect',
+      pending_product: 'Pending Product',
+      product_recovery: 'Product Open / Recovery',
+    };
 
-    for (const call of activeAlerts.dueFollowUps) {
-      const key = `fu-${call.id}-${activeUser.id}-${todayKey}`;
+    for (const item of allReminders) {
+      const bucket = item.isDue ? 'today' : 'upcoming';
+      const key = `${item.id}-${bucket}-${item.scheduledDate}-${activeUser.id}-${todayKey}`;
       if (!pushedReminderKeysRef.current.has(key)) {
         pushedReminderKeysRef.current.add(key);
+        const typeLabel = typeLabelMap[item.type];
+        const title =
+          item.type === 'product_recovery'
+            ? item.isDue
+              ? `Ajke Product Open Korte Hobe (${item.customerName})`
+              : `Upcoming Product Open (${item.scheduledDate})`
+            : item.isDue
+            ? `Today's Call Reminder (${typeLabel})`
+            : `Upcoming Call (${item.scheduledDate}) · ${typeLabel}`;
+        const body = formatReminderNotificationBody({
+          name: item.customerName,
+          custId: item.custId,
+          username: item.username,
+          reason:
+            item.type === 'product_recovery' && item.isDue
+              ? `Ajke ei user er product open korte hobe (${item.scheduledDate})`
+              : item.reasonLabel,
+        });
+        sendBrowserWebPush(title, body, key);
+      }
+    }
+  }, [authStatus, allReminders, activeUser.id, state.webPushEnabled]);
+
+  // Fire Web-Based Push Notification to assigned operator when a Task is assigned to them
+  useEffect(() => {
+    if (
+      authStatus !== 'authenticated' ||
+      !state.webPushEnabled ||
+      getWebPushPermission() !== 'granted'
+    ) {
+      return;
+    }
+    for (const msg of unreadTaskMessagesForActiveUser) {
+      const key = `task-assign-${msg.id}-${activeUser.id}`;
+      if (!pushedTaskMsgKeysRef.current.has(key)) {
+        pushedTaskMsgKeysRef.current.add(key);
+        const body = formatReminderNotificationBody({
+          name: msg.customerName,
+          custId: msg.custId,
+          username: msg.username,
+          reason: msg.reason,
+        });
         sendBrowserWebPush(
-          `Follow-Up Call Due: ${call.name}`,
-          `${call.username} · ${formatBangladeshMobile(call.mobile)} · Call By: ${call.callBy}`,
+          `New Task Assigned (${msg.targetMonth} Collection)`,
+          body,
           key
         );
       }
     }
-
-    for (const call of activeAlerts.noResponseRecalls) {
-      const key = `nr-${call.id}-${activeUser.id}-${todayKey}`;
-      if (!pushedReminderKeysRef.current.has(key)) {
-        pushedReminderKeysRef.current.add(key);
-        sendBrowserWebPush(
-          `No Response Call Reminder: ${call.name}`,
-          `${call.username} · ${formatBangladeshMobile(call.mobile)} · Call Again (${call.callBy})`,
-          key
-        );
-      }
-    }
-
-    for (const prod of activeAlerts.turnOffReconnects) {
-      const key = `to-${prod.id}-${activeUser.id}-${todayKey}`;
-      if (!pushedReminderKeysRef.current.has(key)) {
-        pushedReminderKeysRef.current.add(key);
-        sendBrowserWebPush(
-          `Turn Off Reconnect Reminder: ${prod.userName}`,
-          `${prod.userId} · ${formatBangladeshMobile(prod.mobileNumber)} · Target: ${
-            prod.reconnectCallDate || prod.reconnectMonth
-          }`,
-          key
-        );
-      }
-    }
-
-    for (const prod of activeAlerts.pendingProductReminders) {
-      const key = `pp-${prod.id}-${activeUser.id}-${todayKey}`;
-      if (!pushedReminderKeysRef.current.has(key)) {
-        pushedReminderKeysRef.current.add(key);
-        sendBrowserWebPush(
-          `Pending Product Reminder (${prod.month}): ${prod.userName}`,
-          `${prod.userId} · ${formatBangladeshMobile(prod.mobileNumber)} · Call By: ${
-            prod.pendingCallBy || activeUser.name
-          }`,
-          key
-        );
-      }
-    }
-  }, [activeAlerts, activeUser.id, activeUser.name, state.webPushEnabled]);
+  }, [
+    authStatus,
+    unreadTaskMessagesForActiveUser,
+    activeUser.id,
+    state.webPushEnabled,
+  ]);
 
   useEffect(() => {
     if (!liveToast) return;
@@ -501,13 +982,13 @@ export default function App() {
     if (result === 'granted') {
       setState((prev) => ({ ...prev, webPushEnabled: true }));
       sendBrowserWebPush(
-        'FiberFlow Reminder Push Enabled',
-        'You will now receive browser Web Push alerts when Call Reminders are due.',
+        'SpeedNet Khulna Reminder Push Enabled',
+        'You will now receive browser Web Push alerts for Today & Upcoming Call Reminders and Assigned Tasks.',
         'reminder-push-enabled'
       );
       setLiveToast({
         title: 'Reminder Web Push Enabled',
-        detail: 'Browser push alerts are active for your scheduled Call Reminders.',
+        detail: 'Browser push alerts are active for Call Reminders & Assigned Tasks.',
       });
     } else if (result === 'denied') {
       setLiveToast({
@@ -518,28 +999,38 @@ export default function App() {
   };
 
   const handleTestReminderWebPush = () => {
-    const count = activeAlerts.totalCount;
-    const title =
-      count > 0
-        ? `Call Reminder Alert (${count} Active)`
-        : 'FiberFlow Call Reminder Test';
-    const detail =
-      count > 0
-        ? `You have ${count} active callback/follow-up reminder(s) waiting in Call Reminders.`
-        : `Reminder web push is configured for ${activeUser.name}. Scheduled Follow-Up & Turn Off calls will alert here.`;
+    const first = allReminders[0];
+    const title = first
+      ? first.isDue
+        ? `Today's Call Reminder (${allReminders.filter((r) => r.isDue).length} Due)`
+        : `Upcoming Call (${first.scheduledDate})`
+      : 'SpeedNet Khulna Call Reminder Test';
+    const detail = first
+      ? formatReminderNotificationBody({
+          name: first.customerName,
+          custId: first.custId,
+          username: first.username,
+          reason: first.reasonLabel,
+        })
+      : formatReminderNotificationBody({
+          name: activeUser.name,
+          custId: 'CID-SAMPLE',
+          username: activeUser.email.split('@')[0] || 'operator',
+          reason: 'Follow Up Call (Test Alert)',
+        });
 
     if (getWebPushPermission() === 'granted') {
       sendBrowserWebPush(title, detail, `reminder-test-${Date.now()}`);
       setLiveToast({
         title: 'Sent Reminder Web Push',
-        detail,
+        detail: detail.replace(/\n/g, ' · '),
       });
     } else {
       void handleEnableWebPush();
     }
   };
 
-  // Stage 3: Product Collection commit + duplicate/cross-month check handlers
+  // Stage 3: Product Collection commit + duplicate/cross-month check + Task Assignee auto-message
   const commitProductRecord = (
     record: ProductCollectionRecord,
     isNew: boolean,
@@ -547,39 +1038,86 @@ export default function App() {
     customTitle?: string,
     customDetail?: string
   ) => {
+    const nowIso = new Date().toISOString();
+    const enrichedRecord: ProductCollectionRecord = removedTask
+      ? {
+          ...record,
+          custId: record.custId || removedTask.custId,
+          assignedBy: record.assignedBy || activeUser.name,
+          assignedAt: record.assignedAt || nowIso,
+          taskAlertPending: true,
+        }
+      : record;
+
+    const matchedAssignee = removedTask
+      ? state.users.find((u) => u.id === enrichedRecord.assignedUserId) ??
+        state.users.find(
+          (u) =>
+            u.name.trim().toLowerCase() ===
+            (
+              enrichedRecord.assignedUserName ||
+              enrichedRecord.openBy ||
+              ''
+            )
+              .trim()
+              .toLowerCase()
+        )
+      : undefined;
+
+    const taskMsg =
+      removedTask && matchedAssignee
+        ? buildTaskAssignmentMessage({
+            assignedUser: matchedAssignee,
+            assignedBy: activeUser.name,
+            record: enrichedRecord,
+            task: removedTask,
+          })
+        : undefined;
+
     setState((prev) => ({
       ...prev,
       products: isNew
-        ? [...prev.products, record]
-        : prev.products.map((p) => (p.id === record.id ? record : p)),
+        ? [...prev.products, enrichedRecord]
+        : prev.products.map((p) => (p.id === enrichedRecord.id ? enrichedRecord : p)),
       tasks: removedTask
         ? prev.tasks.filter((t) => t.id !== removedTask.id)
         : prev.tasks,
+      taskMessages: taskMsg
+        ? [taskMsg, ...(prev.taskMessages ?? [])]
+        : prev.taskMessages ?? [],
     }));
 
     const turnOffScheduleNote =
-      isTurnOffReason(record.reasonForLeaving) && record.reconnectMonth
-        ? ` · Turn Off Reconnect Call scheduled: ${record.reconnectMonth}${
-            record.reconnectCallDate ? ` (${record.reconnectCallDate})` : ''
+      isTurnOffReason(enrichedRecord.reasonForLeaving) && enrichedRecord.reconnectMonth
+        ? ` · Turn Off Reconnect Call scheduled: ${enrichedRecord.reconnectMonth}${
+            enrichedRecord.reconnectCallDate ? ` (${enrichedRecord.reconnectCallDate})` : ''
           }`
         : '';
+
+    const autoMsgNote = taskMsg
+      ? ` · Auto-message sent to ${taskMsg.recipientUserName}`
+      : '';
 
     notifyToast(
       customTitle ??
         (isNew
-          ? `Added ${record.month} Collection Entry for ${record.userName}`
-          : `Updated ${record.month} Collection Entry for ${record.userName}`),
-      customDetail ??
-        `${record.plan} · ${record.lineCategory || 'Line Pending'} · ONU: ${record.onu}, Fiber: ${record.fiber}${turnOffScheduleNote}`
+          ? `Added ${enrichedRecord.month} Collection Entry for ${enrichedRecord.userName}`
+          : `Updated ${enrichedRecord.month} Collection Entry for ${enrichedRecord.userName}`),
+      (customDetail ??
+        `${enrichedRecord.plan} · ${enrichedRecord.lineCategory || 'Line Pending'} · ONU: ${enrichedRecord.onu}, Fiber: ${enrichedRecord.fiber}${turnOffScheduleNote}`) +
+        autoMsgNote
     );
 
-    if (isTurnOffReason(record.reasonForLeaving) && record.reconnectCallDate) {
+    if (isTurnOffReason(enrichedRecord.reasonForLeaving) && enrichedRecord.reconnectCallDate) {
       triggerReminderWebPush(
-        `Turn Off Reminder Scheduled (${record.reconnectCallDate})`,
-        `${record.userName} (@${record.userId}) · Reconnect Month: ${
-          record.reconnectMonth || record.month
-        }`,
-        `rem-turnoff-sched-${record.id}`
+        `Upcoming Call (${enrichedRecord.reconnectCallDate}) · Turn Off Reconnect`,
+        formatReminderNotificationBody({
+          name: enrichedRecord.userName,
+          custId: enrichedRecord.custId,
+          username: enrichedRecord.userId,
+          reason: enrichedRecord.reasonForLeaving || 'Turn Off',
+        }),
+        `rem-turnoff-sched-${enrichedRecord.id}`
       );
     }
 
@@ -591,7 +1129,7 @@ export default function App() {
           isValidAppsScriptUrl(c.webAppUrl)
       )
       .forEach((conn) => {
-        void syncProductRecordToSheet(conn, record, 'upsert');
+        void syncProductRecordToSheet(conn, enrichedRecord);
       });
 
     if (removedTask) {
@@ -609,6 +1147,21 @@ export default function App() {
   };
 
   const handleSaveProduct = (record: ProductCollectionRecord, isNew: boolean) => {
+    if (isNew && !can('add_product')) {
+      setLiveToast({
+        title: 'Add Permission Required',
+        detail: 'Your role has view-only access and cannot add Product Collection rows.',
+      });
+      return;
+    }
+    if (!isNew && !can('edit_product') && !can('update_open_by')) {
+      setLiveToast({
+        title: 'Edit Permission Required',
+        detail: 'Your role has view-only access and cannot edit Product Collection rows.',
+      });
+      return;
+    }
+
     const existing = !isNew
       ? state.products.find((p) => p.id === record.id)
       : undefined;
@@ -667,33 +1220,6 @@ export default function App() {
     commitProductRecord(record, isNew);
   };
 
-  const handleDeleteProduct = (id: string) => {
-    const target = state.products.find((p) => p.id === id);
-    if (!target) return;
-    const ctrl = canUserControlProductRecord(
-      activeUser,
-      state.roles,
-      target,
-      state.monthLocks
-    );
-    if (ctrl.lockInfo.locked) {
-      setLiveToast({
-        title: `${target.month} Sheet Locked`,
-        detail: 'Cannot delete records from a locked monthly sheet.',
-      });
-      return;
-    }
-
-    setState((prev) => ({
-      ...prev,
-      products: prev.products.filter((p) => p.id !== id),
-    }));
-    notifyToast(
-      `Removed ${target.month} Entry (${target.userName})`,
-      `User ID: ${target.userId} · ${target.plan}`
-    );
-  };
-
   const handleUpdatePendingProduct = (
     recordId: string,
     patch: PendingProductUpdatePatch
@@ -743,8 +1269,13 @@ export default function App() {
 
     if (patch.isCallAttempt && updated.pendingFollowUpDate) {
       triggerReminderWebPush(
-        `Pending Product Reminder (${updated.pendingFollowUpDate})`,
-        `${updated.userName} (@${updated.userId}) · ${updated.month} Sheet · Call By: ${activeUser.name}`,
+        `Call Reminder (${updated.pendingFollowUpDate}) · Pending Product`,
+        formatReminderNotificationBody({
+          name: updated.userName,
+          custId: updated.custId,
+          username: updated.userId,
+          reason: updated.reasonForLeaving || 'Pending Equipment Collection',
+        }),
         `rem-pending-${updated.id}`
       );
     }
@@ -757,7 +1288,7 @@ export default function App() {
           isValidAppsScriptUrl(c.webAppUrl)
       )
       .forEach((conn) => {
-        void syncProductRecordToSheet(conn, updated, 'upsert');
+        void syncProductRecordToSheet(conn, updated);
       });
   };
 
@@ -766,6 +1297,13 @@ export default function App() {
     field: 'onu' | 'fiber' | 'tj' | 'adapter' | 'openBy',
     value: string
   ) => {
+    if (!can('update_open_by')) {
+      setLiveToast({
+        title: 'Edit Permission Required',
+        detail: 'Your role does not have permission to update Open By or equipment status.',
+      });
+      return;
+    }
     const existing = state.products.find((p) => p.id === id);
     if (!existing) return;
 
@@ -825,7 +1363,7 @@ export default function App() {
           isValidAppsScriptUrl(c.webAppUrl)
       )
       .forEach((conn) => {
-        void syncProductRecordToSheet(conn, updated, 'upsert');
+        void syncProductRecordToSheet(conn, updated);
       });
   };
 
@@ -941,28 +1479,44 @@ export default function App() {
   const handleMarkActiveOutside = (phoneCallId: string) => {
     const target = state.phoneCalls.find((c) => c.id === phoneCallId);
     if (!target) return;
+    const updatedRecord: PhoneCallRecord = {
+      ...target,
+      markedActiveOutside: true,
+      archivedFromQueue: true,
+      needsRecall: false,
+      followUpResolved: true,
+    };
     setState((prev) => ({
       ...prev,
       phoneCalls: prev.phoneCalls.map((c) =>
-        c.id === phoneCallId
-          ? {
-              ...c,
-              markedActiveOutside: true,
-              archivedFromQueue: true,
-              needsRecall: false,
-              followUpResolved: true,
-            }
-          : c
+        c.id === phoneCallId ? updatedRecord : c
       ),
     }));
     notifyToast(
       `Verified Active & Cleared: ${target.name} (${target.username})`,
       `${activeUser.name} confirmed subscriber is Active in billing software and removed from queue.`
     );
+    state.connections
+      .filter(
+        (c) =>
+          c.autoSync &&
+          (c.target === 'phone_call' || c.target === 'unified') &&
+          isValidAppsScriptUrl(c.webAppUrl)
+      )
+      .forEach((conn) => {
+        void syncPhoneCallRecordToSheet(conn, updatedRecord);
+      });
   };
 
   // Mark Turn Off reconnection call completed
   const handleCompleteTurnOffReconnect = (productId: string) => {
+    if (!can('edit_call_reminders')) {
+      setLiveToast({
+        title: 'Edit Permission Required',
+        detail: 'Your role has view-only access to Call Reminders.',
+      });
+      return;
+    }
     const target = state.products.find((p) => p.id === productId);
     if (!target) return;
     const updated: ProductCollectionRecord = {
@@ -986,7 +1540,7 @@ export default function App() {
           isValidAppsScriptUrl(c.webAppUrl)
       )
       .forEach((conn) => {
-        void syncProductRecordToSheet(conn, updated, 'upsert');
+        void syncProductRecordToSheet(conn, updated);
       });
   };
 
@@ -1069,8 +1623,13 @@ export default function App() {
         `${updates.callBy} — added to Call Reminders for callback · "${remarkSummary}"`
       );
       triggerReminderWebPush(
-        `Call Again Reminder (No Response): ${existing.name}`,
-        `${existing.username} · ${formatBangladeshMobile(existing.mobile)} · Call By: ${updates.callBy}`,
+        `Today's Call Reminder (No Response Recall)`,
+        formatReminderNotificationBody({
+          name: existing.name,
+          custId: existing.custId,
+          username: existing.username,
+          reason: updates.reason || 'No Response',
+        }),
         `rem-nr-${existing.id}`
       );
     } else if (followUpSelected && followUpDate && !allowDone) {
@@ -1080,8 +1639,13 @@ export default function App() {
         `${existing.name} (@${existing.username}) · Call By: ${updates.callBy}`
       );
       triggerReminderWebPush(
-        `Follow-Up Reminder (${formattedFollowUp}): ${existing.name}`,
-        `${existing.username} · ${formatBangladeshMobile(existing.mobile)} · Call By: ${updates.callBy}`,
+        `Follow-Up Reminder (${formattedFollowUp})`,
+        formatReminderNotificationBody({
+          name: existing.name,
+          custId: existing.custId,
+          username: existing.username,
+          reason: updates.reason || 'Follow Up Call',
+        }),
         `rem-fu-${existing.id}`
       );
     } else {
@@ -1195,6 +1759,13 @@ export default function App() {
     parsed: ParsedProductCollectionUpload,
     updateSameMonthDuplicates: boolean
   ) => {
+    if (!can('add_product')) {
+      setLiveToast({
+        title: 'Add Permission Required',
+        detail: 'Your role does not have permission to upload Product Collection rows.',
+      });
+      return;
+    }
     const existingTargetRecords = state.products.filter(
       (p) => p.month === targetMonth
     );
@@ -1437,60 +2008,116 @@ export default function App() {
     );
 
     if (!patch) {
-      setSelectedMonth(existingOtherRecord.month);
-      setActiveTab('product_collection');
-      const canEditTarget = canUserControlProductRecord(
-        activeUser,
-        state.roles,
-        finalUpdated,
-        state.monthLocks
-      );
-      if (canEditTarget.allowed) {
-        setExternalEditProductId(existingOtherRecord.id);
+      if (navigateToTab('product_collection')) {
+        setSelectedMonth(existingOtherRecord.month);
+        const canEditTarget = canUserControlProductRecord(
+          activeUser,
+          state.roles,
+          finalUpdated,
+          state.monthLocks
+        );
+        if (canEditTarget.allowed) {
+          setExternalEditProductId(existingOtherRecord.id);
+        }
       }
     }
 
     shiftProductConflict();
   };
 
-  const handleAddPhoneCustomer = async (rawRecord: PhoneCallRecord) => {
-    const record: PhoneCallRecord = {
-      ...rawRecord,
-      mobile: formatBangladeshMobile(rawRecord.mobile),
-    };
+  const handleAddManualTask = async (input: {
+    name: string;
+    custId: string;
+    username: string;
+    packagePlan: string;
+    productRecoveryDate: string;
+    reasonForLeaving: string;
+    address: string;
+    callRemarks: string;
+    callBy: string;
+  }) => {
+    if (!can('add_task') && !can('manage_tasks')) {
+      setLiveToast({
+        title: 'Add Permission Required',
+        detail: 'Your role does not have permission to add customers to Task List.',
+      });
+      return;
+    }
+
+    const newTask = buildManualTaskRecord({
+      name: input.name,
+      custId: input.custId,
+      username: input.username,
+      packagePlan: input.packagePlan,
+      productRecoveryDate: input.productRecoveryDate,
+      reasonForLeaving: input.reasonForLeaving,
+      address: input.address,
+      callRemarks: input.callRemarks,
+      callBy: input.callBy,
+      actorUser: activeUser,
+      users: state.users,
+      existingTasks: state.tasks,
+      officeRules: state.officeRules,
+    });
+
     setState((prev) => ({
       ...prev,
-      phoneCalls: [...prev.phoneCalls, record],
+      tasks: [newTask, ...prev.tasks],
     }));
+
+    const recoveryDateLabel = newTask.productRecoveryDate || 'Scheduled';
+    const isDueNow = (() => {
+      if (!input.productRecoveryDate.trim()) return false;
+      const nowLocal = new Date();
+      const todayIso = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(
+        2,
+        '0'
+      )}-${String(nowLocal.getDate()).padStart(2, '0')}`;
+      return input.productRecoveryDate <= todayIso;
+    })();
+
     notifyToast(
-      `Added ${record.username} (${record.status}) to Call Queue`,
-      `${record.name} · ${record.mobile} · Balance: ${record.balance}`
+      isDueNow
+        ? `Ajke Product Open Korte Hobe: ${newTask.name}`
+        : `Added Task for ${newTask.name} (@${newTask.username})`,
+      isDueNow
+        ? `Cust ID: ${newTask.custId || '—'} · ${newTask.packagePlan} · Product Recovery Date: ${recoveryDateLabel}`
+        : `${newTask.packagePlan} · Product Open Reminder set for ${recoveryDateLabel}`
     );
+
+    if (newTask.productRecoveryDate) {
+      triggerReminderWebPush(
+        isDueNow
+          ? `Ajke Product Open Korte Hobe (${newTask.name})`
+          : `Product Open Reminder Scheduled (${recoveryDateLabel})`,
+        formatReminderNotificationBody({
+          name: newTask.name,
+          custId: newTask.custId,
+          username: newTask.username,
+          reason: isDueNow
+            ? `Ajke ei user er product open korte hobe (${recoveryDateLabel})`
+            : `Product Open Date: ${recoveryDateLabel}`,
+        }),
+        `rem-pr-task-${newTask.id}`
+      );
+    }
 
     const autoSyncConns = state.connections.filter(
       (c) =>
         c.autoSync &&
-        (c.target === 'phone_call' || c.target === 'unified') &&
+        (c.target === 'task_list' || c.target === 'unified') &&
         isValidAppsScriptUrl(c.webAppUrl)
     );
     for (const conn of autoSyncConns) {
       setBusyConnectionId(conn.id);
-      const res = await syncPhoneCallRecordToSheet(conn, record);
+      const res = await syncTaskRecordToSheet(conn, newTask, 'upsert');
       updateConnectionStatus(conn.id, {
         status: res.ok ? 'connected' : 'error',
         lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
         lastMessage: res.ok
-          ? res.message || `Synced ${record.username} to Phone Call sheet.`
-          : res.error || 'Failed to sync subscriber to Google Sheet.',
+          ? res.message || `Synced manual task ${newTask.username} to Task List sheet.`
+          : res.error || 'Failed to sync task to Google Sheet.',
       });
-      if (!res.ok) {
-        setLiveToast({
-          title: 'Google Sheet Sync Failed',
-          detail:
-            res.error ||
-            'Saved in browser cache only — check your Google Apps Script deployment.',
-        });
-      }
       setBusyConnectionId(null);
     }
   };
@@ -1607,6 +2234,7 @@ export default function App() {
       phoneCalls: [],
       tasks: [],
       callLogs: [],
+      taskMessages: [],
       mockDataPurged: true,
     }));
     setLiveToast({
@@ -1685,6 +2313,7 @@ export default function App() {
         : 'Updated Dropdown Categories',
       `System dropdown options updated by ${activeUser.name}`
     );
+    autoSyncCategories(next);
   };
 
   // Google Apps Script API handlers
@@ -1717,14 +2346,180 @@ export default function App() {
     setBusyConnectionId(null);
   };
 
+  const autoSyncUsersAndRoles = useCallback(
+    (
+      nextUsers: UserAccount[],
+      nextRoles: RoleDefinition[],
+      connectionsOverride?: AppsScriptConnection[]
+    ) => {
+      const conns = connectionsOverride ?? state.connections;
+      conns
+        .filter(
+          (c) =>
+            c.autoSync &&
+            c.target === 'unified' &&
+            isValidAppsScriptUrl(c.webAppUrl)
+        )
+        .forEach((conn) => {
+          void (async () => {
+            const res = await syncUsersAndRolesToSheet(conn, nextUsers, nextRoles);
+            updateConnectionStatus(conn.id, {
+              status: res.ok ? 'connected' : 'error',
+              lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+              lastMessage: res.ok
+                ? res.message || 'Synced Users & Roles to Google Sheet.'
+                : res.error || 'Failed to sync Users & Roles to Google Sheet.',
+            });
+          })();
+        });
+    },
+    [state.connections]
+  );
+
+  const autoSyncCategories = useCallback(
+    (
+      nextCategories: SystemCategories,
+      connectionsOverride?: AppsScriptConnection[]
+    ) => {
+      const conns = connectionsOverride ?? state.connections;
+      conns
+        .filter(
+          (c) =>
+            c.autoSync &&
+            c.target === 'unified' &&
+            isValidAppsScriptUrl(c.webAppUrl)
+        )
+        .forEach((conn) => {
+          void (async () => {
+            const res = await syncCategoriesToSheet(conn, nextCategories);
+            updateConnectionStatus(conn.id, {
+              status: res.ok ? 'connected' : 'error',
+              lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+              lastMessage: res.ok
+                ? res.message || 'Synced Settings options to Google Sheet.'
+                : res.error || 'Failed to sync Settings options to Google Sheet.',
+            });
+          })();
+        });
+    },
+    [state.connections]
+  );
+
+  const handleManualSyncCategories = async () => {
+    const unifiedConns = state.connections.filter(
+      (c) => c.target === 'unified' && isValidAppsScriptUrl(c.webAppUrl)
+    );
+    if (unifiedConns.length === 0) {
+      navigateToTab(
+        'google_sheet_api',
+        'Configure your Google Sheet Web App URL first to sync Settings options.'
+      );
+      return;
+    }
+    for (const conn of unifiedConns) {
+      setBusyConnectionId(conn.id);
+      const res = await syncCategoriesToSheet(conn, state.categories);
+      updateConnectionStatus(conn.id, {
+        status: res.ok ? 'connected' : 'error',
+        lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+        lastMessage: res.ok
+          ? res.message || 'Synced Settings options to Google Sheet.'
+          : res.error || 'Settings sync failed.',
+      });
+      notifyToast(
+        res.ok ? 'Settings Options Synced to Google Sheet' : 'Settings Sync Failed',
+        res.ok
+          ? res.message || 'Updated Settings tab in Google Sheet.'
+          : res.error || 'Could not reach Google Apps Script.'
+      );
+      setBusyConnectionId(null);
+    }
+  };
+
+  const handleAuthenticated = useCallback(
+    (user: UserAccount, newPasswordHash?: string) => {
+      if (newPasswordHash) {
+        const updatedUsers = state.users.map((u) =>
+          u.id === user.id ? { ...u, passwordHash: newPasswordHash } : u
+        );
+        setState((prev) => ({
+          ...prev,
+          users: prev.users.map((u) =>
+            u.id === user.id ? { ...u, passwordHash: newPasswordHash } : u
+          ),
+          activeUserId: user.id,
+        }));
+        autoSyncUsersAndRoles(updatedUsers, state.roles, state.connections);
+      } else {
+        setState((prev) => ({ ...prev, activeUserId: user.id }));
+      }
+      setAuthStatus('authenticated');
+      setLiveToast({
+        title: `Signed in as ${user.name}`,
+        detail: 'Session active — refreshing will keep you logged in.',
+      });
+    },
+    [autoSyncUsersAndRoles, state.users, state.roles, state.connections]
+  );
+
+  const handleLogout = useCallback(() => {
+    void logoutAuthSession();
+    pushedReminderKeysRef.current.clear();
+    pushedTaskMsgKeysRef.current.clear();
+    setAuthStatus('unauthenticated');
+    setLiveToast({
+      title: 'Signed Out',
+      detail: 'Your session has been closed. Sign in to continue.',
+    });
+  }, []);
+
+  const handleDismissTaskMessage = useCallback(
+    (msg: TaskAssignmentMessage) => {
+      const targetProd = state.products.find((p) => p.id === msg.productId);
+      const updatedProd = targetProd
+        ? { ...targetProd, taskAlertPending: false }
+        : undefined;
+
+      setState((prev) => ({
+        ...prev,
+        taskMessages: (prev.taskMessages ?? []).map((m) =>
+          m.id === msg.id || m.productId === msg.productId
+            ? { ...m, read: true }
+            : m
+        ),
+        products: updatedProd
+          ? prev.products.map((p) => (p.id === updatedProd.id ? updatedProd : p))
+          : prev.products,
+      }));
+
+      if (updatedProd) {
+        state.connections
+          .filter(
+            (c) =>
+              c.autoSync &&
+              (c.target === 'product_collection' || c.target === 'unified') &&
+              isValidAppsScriptUrl(c.webAppUrl)
+          )
+          .forEach((conn) => {
+            void syncProductRecordToSheet(conn, updatedProd);
+          });
+      }
+    },
+    [state.products, state.connections]
+  );
+
   const handleInitSheets = async (conn: AppsScriptConnection) => {
     setBusyConnectionId(conn.id);
-    const res = await initializeMonthlySheets(conn);
+    const res = await initializeMonthlySheets(conn, state.categories);
+    if (res.ok && conn.target === 'unified') {
+      await syncUsersAndRolesToSheet(conn, state.users, state.roles);
+    }
     updateConnectionStatus(conn.id, {
       status: res.ok ? 'connected' : 'error',
       lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
       lastMessage: res.ok
-        ? res.message || 'Initialized Jan-Dec, Phone Call, and Task List sheets.'
+        ? res.message ||
+          'Initialized Jan-Dec, Phone Call, Task List, Users, Roles & Settings sheets.'
         : res.error || 'Initialization failed.',
     });
     notifyToast(
@@ -1741,13 +2536,17 @@ export default function App() {
       state.products,
       state.phoneCalls,
       state.tasks,
-      state.callLogs
+      state.callLogs,
+      undefined,
+      state.users,
+      state.roles,
+      state.categories
     );
     updateConnectionStatus(conn.id, {
       status: res.ok ? 'connected' : 'error',
       lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
       lastMessage: res.ok
-        ? res.message || 'Pushed records to Google Sheet.'
+        ? res.message || 'Pushed records, users/roles & settings to Google Sheet.'
         : res.error || 'Push sync failed.',
     });
     notifyToast(
@@ -1766,35 +2565,121 @@ export default function App() {
       const pullPhoneCalls =
         conn.target === 'phone_call' || conn.target === 'unified';
       const pullTasks = conn.target === 'task_list' || conn.target === 'unified';
+      const pullUnified = conn.target === 'unified';
 
-      setState((prev) => ({
-        ...prev,
-        products:
-          pullProducts && res.data?.products && res.data.products.length > 0
-            ? res.data.products
-            : prev.products,
-        phoneCalls:
-          pullPhoneCalls &&
-          res.data?.phoneCalls &&
-          res.data.phoneCalls.length > 0
-            ? res.data.phoneCalls
-            : prev.phoneCalls,
-        tasks:
-          pullTasks && res.data?.tasks && res.data.tasks.length > 0
-            ? res.data.tasks
-            : prev.tasks,
-      }));
+      setState((prev) => {
+        const pulledRoles =
+          pullUnified && res.data?.roles && res.data.roles.length > 0
+            ? res.data.roles.map((r) =>
+                r.id === 'role-super-admin'
+                  ? { ...r, permissions: ALL_PERMISSIONS.map((p) => p.key) }
+                  : {
+                      ...r,
+                      permissions: r.permissions.filter(
+                        (p) => (p as string) !== 'delete_product'
+                      ),
+                    }
+              )
+            : prev.roles;
+        const pulledUsers =
+          pullUnified && res.data?.users && res.data.users.length > 0
+            ? res.data.users.map((u) => {
+                const localMatch = prev.users.find((lu) => lu.id === u.id);
+                return {
+                  ...u,
+                  passwordHash: u.passwordHash || localMatch?.passwordHash,
+                  ...(Array.isArray(u.customPermissions)
+                    ? {
+                        customPermissions: u.customPermissions.filter(
+                          (p) => (p as string) !== 'delete_product'
+                        ),
+                      }
+                    : {}),
+                };
+              })
+            : prev.users;
+        const nextActiveUserId = pulledUsers.some((u) => u.id === prev.activeUserId)
+          ? prev.activeUserId
+          : pulledUsers[0]?.id ?? prev.activeUserId;
+
+        const remoteCats = pullUnified ? res.data?.categories : undefined;
+        const mergedCategories: SystemCategories = remoteCats
+          ? {
+              plans:
+                Array.isArray(remoteCats.plans) && remoteCats.plans.length > 0
+                  ? remoteCats.plans
+                  : prev.categories.plans,
+              reasonsForLeaving:
+                Array.isArray(remoteCats.reasonsForLeaving) &&
+                remoteCats.reasonsForLeaving.length > 0
+                  ? remoteCats.reasonsForLeaving
+                  : prev.categories.reasonsForLeaving,
+              lineCategories:
+                Array.isArray(remoteCats.lineCategories) &&
+                remoteCats.lineCategories.length > 0
+                  ? remoteCats.lineCategories
+                  : prev.categories.lineCategories,
+              openByStaff:
+                Array.isArray(remoteCats.openByStaff) &&
+                remoteCats.openByStaff.length > 0
+                  ? remoteCats.openByStaff
+                  : prev.categories.openByStaff,
+              callReasons:
+                Array.isArray(remoteCats.callReasons) &&
+                remoteCats.callReasons.length > 0
+                  ? remoteCats.callReasons
+                  : prev.categories.callReasons,
+              equipmentStatuses:
+                Array.isArray(remoteCats.equipmentStatuses) &&
+                remoteCats.equipmentStatuses.length > 0
+                  ? remoteCats.equipmentStatuses
+                  : prev.categories.equipmentStatuses,
+              callReasonRules: {
+                ...(prev.categories.callReasonRules ?? {}),
+                ...(remoteCats.callReasonRules ?? {}),
+              },
+            }
+          : prev.categories;
+
+        return {
+          ...prev,
+          products:
+            pullProducts && res.data?.products && res.data.products.length > 0
+              ? res.data.products
+              : prev.products,
+          phoneCalls:
+            pullPhoneCalls &&
+            res.data?.phoneCalls &&
+            res.data.phoneCalls.length > 0
+              ? res.data.phoneCalls
+              : prev.phoneCalls,
+          tasks:
+            pullTasks && res.data?.tasks && res.data.tasks.length > 0
+              ? res.data.tasks
+              : prev.tasks,
+          callLogs:
+            pullPhoneCalls &&
+            res.data?.callLogs &&
+            res.data.callLogs.length > 0
+              ? res.data.callLogs
+              : prev.callLogs,
+          categories: mergedCategories,
+          roles: pulledRoles,
+          users: pulledUsers,
+          activeUserId: nextActiveUserId,
+        };
+      });
     }
     updateConnectionStatus(conn.id, {
       status: res.ok ? 'connected' : 'error',
       lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
       lastMessage: res.ok
-        ? 'Pulled latest records from Google Sheet.'
+        ? 'Pulled latest records, users/roles & settings from Google Sheet.'
         : res.error || 'Pull failed.',
     });
     notifyToast(
       res.ok ? `Pulled Sheet Data (${conn.name})` : `Pull Failed: ${conn.name}`,
-      res.ok ? 'Portal tables updated from Google Sheet.' : res.error || ''
+      res.ok ? 'Portal tables & settings updated from Google Sheet.' : res.error || ''
     );
     setBusyConnectionId(null);
   };
@@ -1808,12 +2693,17 @@ export default function App() {
         isValidAppsScriptUrl(c.webAppUrl)
     );
     if (matching.length === 0) {
-      setActiveTab('google_sheet_api');
-      setLiveToast({
-        title: 'Connect Google Apps Script First',
-        detail:
-          'Deploy Code.gs in Google Sheets and paste your Web App URL on the Google Sheet API page.',
-      });
+      navigateToTab(
+        'google_sheet_api',
+        'Ask an admin with Google Sheet API access to configure the Web App URL.'
+      );
+      if (canAccessTab('google_sheet_api')) {
+        setLiveToast({
+          title: 'Connect Google Apps Script First',
+          detail:
+            'Deploy Code.gs in Google Sheets and paste your Web App URL on the Google Sheet API page.',
+        });
+      }
       return;
     }
     for (const conn of matching) {
@@ -1869,6 +2759,19 @@ export default function App() {
     }
   };
 
+  if (authStatus !== 'authenticated') {
+    return (
+      <>
+        <LoginView
+          users={state.users}
+          isCheckingSession={authStatus === 'checking'}
+          onAuthenticated={handleAuthenticated}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
   return (
     <div className="min-h-screen apple-glass-canvas text-slate-900 flex flex-col sm:flex-row">
       <SideNav
@@ -1877,11 +2780,10 @@ export default function App() {
           if (tab === 'settings') {
             setSettingsInitialSubTab('categories');
           }
-          setActiveTab(tab);
+          navigateToTab(tab);
         }}
         pendingTaskCount={pendingTaskCount}
         pendingProductCount={pendingProductCount}
-        canAccessPendingProduct={can('manage_pending_products')}
         connectedSheetsCount={connectedSheetsCount}
         activeAlerts={activeAlerts}
         webPushEnabled={state.webPushEnabled}
@@ -1890,40 +2792,211 @@ export default function App() {
         onToggleWebPush={(enabled) =>
           setState((prev) => ({ ...prev, webPushEnabled: enabled }))
         }
-        users={state.users}
         roles={state.roles}
         activeUser={activeUser}
-        onSwitchUser={(userId) => {
-          const next = state.users.find((u) => u.id === userId);
-          setState((prev) => ({ ...prev, activeUserId: userId }));
-          if (next) {
-            setLiveToast({
-              title: `Switched Operator to ${next.name}`,
-              detail:
-                'Permissions, assigned locked-month control, and Call By / Input By stamps now reflect this account.',
-            });
-          }
-        }}
+        onLogout={handleLogout}
+        onOpenProfileModal={() => setProfileModalOpen(true)}
       />
 
       {/* Main Content */}
       <main className="flex-1 min-w-0">
         <div className="max-w-[1400px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-          {activeTab === 'dashboard' && (
+          {/* Task List Assignee Auto-Message Inbox */}
+          {unreadTaskMessagesForActiveUser.length > 0 && (
+            <div className="mb-5 glass-panel rounded-2xl p-4 border border-blue-200/80 bg-blue-50/75 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 text-xs font-bold text-[#0071e3]">
+                  <ClipboardList className="w-4 h-4" />
+                  Assigned Task Auto-Message ({unreadTaskMessagesForActiveUser.length})
+                </span>
+                <span className="text-[11px] font-medium text-slate-500">
+                  Assigned directly to {activeUser.name}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {unreadTaskMessagesForActiveUser.map((msg) => (
+                  <div
+                    key={msg.id}
+                    className="rounded-xl bg-white/85 border border-blue-100 px-3.5 py-2.5 flex items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-1 text-[11px]">
+                      <p className="font-semibold text-slate-900">
+                        {msg.targetMonth} Collection · Assigned by {msg.assignedBy}
+                      </p>
+                      <div className="grid grid-cols-[72px_1fr] gap-x-2 gap-y-0.5 text-slate-700">
+                        <span className="text-slate-500 font-medium">Name:</span>
+                        <span className="font-semibold text-slate-900 truncate">
+                          {msg.customerName}
+                        </span>
+                        <span className="text-slate-500 font-medium">Cust ID:</span>
+                        <span className="font-mono text-slate-800">{msg.custId}</span>
+                        <span className="text-slate-500 font-medium">User Name:</span>
+                        <span className="font-mono font-semibold text-[#0071e3] truncate">
+                          @{msg.username}
+                        </span>
+                        <span className="text-slate-500 font-medium">Reason:</span>
+                        <span className="text-slate-800 truncate">{msg.reason}</span>
+                      </div>
+                    </div>
+                    <div className="flex flex-col gap-1.5 shrink-0">
+                      {canAccessTab('product_collection') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleDismissTaskMessage(msg);
+                            if (navigateToTab('product_collection')) {
+                              setSelectedMonth(msg.targetMonth);
+                            }
+                          }}
+                          className="px-2.5 py-1 text-[11px] font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-lg cursor-pointer"
+                        >
+                          Open
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleDismissTaskMessage(msg)}
+                        className="inline-flex items-center justify-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" />
+                        Got it
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Today's Product Open / Recovery Reminder Banner */}
+          {(() => {
+            const visibleRecoveryAlerts = activeAlerts.productRecoveryReminders.filter(
+              (r) => !dismissedRecoveryAlertIds.includes(r.id)
+            );
+            if (visibleRecoveryAlerts.length === 0) return null;
+            return (
+              <div className="mb-5 glass-panel rounded-2xl p-4 border border-amber-300/80 bg-amber-50/80 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 text-xs font-bold text-amber-800">
+                    <PackageCheck className="w-4 h-4" />
+                    Product Open Reminder ({visibleRecoveryAlerts.length}) — Ajke ei user er product open korte hobe
+                  </span>
+                  {canAccessTab('call_reminders') && (
+                    <button
+                      type="button"
+                      onClick={() => navigateToTab('call_reminders')}
+                      className="text-[11px] font-semibold text-amber-800 hover:text-amber-950 underline cursor-pointer"
+                    >
+                      View all in Call Reminders
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {visibleRecoveryAlerts.map((item) => (
+                    <div
+                      key={item.id}
+                      className="rounded-xl bg-white/90 border border-amber-200 px-3.5 py-2.5 flex items-start justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1 text-[11px]">
+                        <p className="font-semibold text-amber-900">
+                          Ajke ei user er product open korte hobe · {item.scheduledDate}
+                        </p>
+                        <div className="grid grid-cols-[72px_1fr] gap-x-2 gap-y-0.5 text-slate-700">
+                          <span className="text-slate-500 font-medium">Name:</span>
+                          <span className="font-semibold text-slate-900 truncate">
+                            {item.customerName}
+                          </span>
+                          <span className="text-slate-500 font-medium">Cust ID:</span>
+                          <span className="font-mono text-slate-800">{item.custId}</span>
+                          <span className="text-slate-500 font-medium">User Name:</span>
+                          <span className="font-mono font-semibold text-[#0071e3] truncate">
+                            @{item.username}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex flex-col gap-1.5 shrink-0">
+                        {item.source === 'task' && canAccessTab('task_list') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDismissedRecoveryAlertIds((prev) =>
+                                prev.includes(item.id) ? prev : [...prev, item.id]
+                              );
+                              if (navigateToTab('task_list')) {
+                                setExternalFocusTaskId(item.id.replace(/^rem-pr-task-/, ''));
+                              }
+                            }}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg cursor-pointer"
+                          >
+                            Open Task
+                          </button>
+                        )}
+                        {item.source === 'product' && canAccessTab('pending_product') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDismissedRecoveryAlertIds((prev) =>
+                                prev.includes(item.id) ? prev : [...prev, item.id]
+                              );
+                              if (navigateToTab('pending_product')) {
+                                setExternalPendingProductId(
+                                  item.id.replace(/^rem-pr-prod-/, '')
+                                );
+                              }
+                            }}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg cursor-pointer"
+                          >
+                            Open Pending
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDismissedRecoveryAlertIds((prev) =>
+                              prev.includes(item.id) ? prev : [...prev, item.id]
+                            )
+                          }
+                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                        >
+                          <Check className="w-3 h-3" />
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
+          {accessibleTabs.length === 0 && (
+            <div className="glass-panel rounded-3xl p-8 text-center max-w-lg mx-auto mt-10">
+              <p className="font-display text-lg font-bold text-slate-900">
+                No Pages Assigned to This Account
+              </p>
+              <p className="text-xs text-slate-600 mt-1.5">
+                Ask a Super Admin to enable page permissions for{' '}
+                <strong>{activeUser.name}</strong> in Settings → User Control &amp; Permissions.
+              </p>
+            </div>
+          )}
+
+          {activeTab === 'dashboard' && canAccessTab('dashboard') && (
             <DashboardView
               products={state.products}
               phoneCalls={state.phoneCalls}
               connections={state.connections}
               onJumpToMonth={(month) => {
-                setSelectedMonth(month);
-                setActiveTab('product_collection');
+                if (navigateToTab('product_collection')) {
+                  setSelectedMonth(month);
+                }
               }}
-              onJumpToPhoneCall={() => setActiveTab('phone_call')}
-              onJumpToSettings={() => setActiveTab('google_sheet_api')}
+              onJumpToPhoneCall={() => navigateToTab('phone_call')}
+              onJumpToSettings={() => navigateToTab('google_sheet_api')}
             />
           )}
 
-          {activeTab === 'phone_call' && (
+          {activeTab === 'phone_call' && canAccessTab('phone_call') && (
             <PhoneCallView
               records={state.phoneCalls}
               products={state.products}
@@ -1937,8 +3010,7 @@ export default function App() {
               onLogCall={handleLogPhoneCall}
               onMarkDoneToTask={(id) => handleMarkDoneToTask(id)}
               onMarkActiveOutside={handleMarkActiveOutside}
-              onJumpToTaskList={() => setActiveTab('task_list')}
-              onAddCustomer={handleAddPhoneCustomer}
+              onJumpToTaskList={() => navigateToTab('task_list')}
               onBulkImport={handleBulkImportPhoneCalls}
               onSyncSheets={() => handleQuickSyncForTarget('phone_call')}
               onClearQueue={handleClearPhoneCallQueue}
@@ -1948,7 +3020,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'task_list' && (
+          {activeTab === 'task_list' && canAccessTab('task_list') && (
             <TaskListView
               tasks={state.tasks}
               users={state.users}
@@ -1958,50 +3030,54 @@ export default function App() {
               officeRules={state.officeRules}
               monthLocks={state.monthLocks}
               canManageTasks={can('manage_tasks')}
+              canAddTask={can('add_task') || can('manage_tasks')}
               canSync={can('sync_sheets')}
               isSyncing={busyConnectionId !== null}
               onSyncSheets={() => handleQuickSyncForTarget('task_list')}
+              onAddManualTask={handleAddManualTask}
               onAssignTaskToCollection={handleAssignTaskToCollection}
-              onJumpToPhoneCall={() => setActiveTab('phone_call')}
+              onJumpToPhoneCall={() => navigateToTab('phone_call')}
+              externalFocusTaskId={externalFocusTaskId}
+              onClearExternalFocusTask={() => setExternalFocusTaskId(null)}
             />
           )}
 
-          {activeTab === 'product_collection' && (
-            <ProductCollectionView
-              records={state.products}
-              selectedMonth={selectedMonth}
-              onSelectMonth={setSelectedMonth}
-              categories={state.categories}
-              activeUser={activeUser}
-              users={state.users}
-              roles={state.roles}
-              officeRules={state.officeRules}
-              monthLocks={state.monthLocks}
-              pendingTaskCount={pendingTaskCount}
-              canAdd={can('add_product')}
-              canEdit={can('edit_product')}
-              canDelete={can('delete_product')}
-              canUpdateOpenBy={can('update_open_by')}
-              canManageMonthLocks={can('manage_month_locks')}
-              canExport={can('export_excel')}
-              canSync={can('sync_sheets')}
-              onSaveRecord={handleSaveProduct}
-              onDeleteRecord={handleDeleteProduct}
-              onQuickFieldChange={handleQuickProductChange}
-              onBulkUploadParsed={handleBulkProductUploadParsed}
-              onSyncSheets={() => handleQuickSyncForTarget('product_collection')}
-              onJumpToTaskList={() => setActiveTab('task_list')}
-              onJumpToMonthLockSettings={() => {
-                setSettingsInitialSubTab('month_locks');
-                setActiveTab('settings');
-              }}
-              externalEditProductId={externalEditProductId}
-              onClearExternalEditProduct={() => setExternalEditProductId(null)}
-              isSyncing={busyConnectionId !== null}
-            />
-          )}
+          {activeTab === 'product_collection' &&
+            canAccessTab('product_collection') && (
+              <ProductCollectionView
+                records={state.products}
+                selectedMonth={selectedMonth}
+                onSelectMonth={setSelectedMonth}
+                categories={state.categories}
+                activeUser={activeUser}
+                users={state.users}
+                roles={state.roles}
+                officeRules={state.officeRules}
+                monthLocks={state.monthLocks}
+                pendingTaskCount={pendingTaskCount}
+                canAdd={can('add_product')}
+                canEdit={can('edit_product')}
+                canUpdateOpenBy={can('update_open_by')}
+                canManageMonthLocks={can('manage_month_locks')}
+                canExport={can('export_excel')}
+                canSync={can('sync_sheets')}
+                onSaveRecord={handleSaveProduct}
+                onQuickFieldChange={handleQuickProductChange}
+                onBulkUploadParsed={handleBulkProductUploadParsed}
+                onSyncSheets={() => handleQuickSyncForTarget('product_collection')}
+                onJumpToTaskList={() => navigateToTab('task_list')}
+                onJumpToMonthLockSettings={() => {
+                  if (navigateToTab('settings')) {
+                    setSettingsInitialSubTab('month_locks');
+                  }
+                }}
+                externalEditProductId={externalEditProductId}
+                onClearExternalEditProduct={() => setExternalEditProductId(null)}
+                isSyncing={busyConnectionId !== null}
+              />
+            )}
 
-          {activeTab === 'pending_product' && (
+          {activeTab === 'pending_product' && canAccessTab('pending_product') && (
             <PendingProductView
               records={state.products}
               categories={state.categories}
@@ -2012,18 +3088,20 @@ export default function App() {
               onSyncSheets={() => handleQuickSyncForTarget('product_collection')}
               onUpdatePendingRecord={handleUpdatePendingProduct}
               onJumpToMonthSheet={(month) => {
-                setSelectedMonth(month);
-                setActiveTab('product_collection');
+                if (navigateToTab('product_collection')) {
+                  setSelectedMonth(month);
+                }
               }}
               externalFocusProductId={externalPendingProductId}
               onClearExternalFocusProduct={() => setExternalPendingProductId(null)}
             />
           )}
 
-          {activeTab === 'call_reminders' && (
+          {activeTab === 'call_reminders' && canAccessTab('call_reminders') && (
             <CallRemindersView
               phoneCalls={state.phoneCalls}
               products={state.products}
+              tasks={state.tasks}
               activeUser={activeUser}
               roles={state.roles}
               officeRules={state.officeRules}
@@ -2035,31 +3113,41 @@ export default function App() {
               }
               onTestReminderWebPush={handleTestReminderWebPush}
               onCallSubscriberNow={(callRec) => {
-                setActiveTab('phone_call');
-                setExternalCallRecordId(callRec.id);
+                if (navigateToTab('phone_call')) {
+                  setExternalCallRecordId(callRec.id);
+                }
               }}
               onCompleteTurnOffReconnect={handleCompleteTurnOffReconnect}
               onJumpToReconnectRecord={(prod) => {
-                setSelectedMonth(prod.month);
-                setActiveTab('product_collection');
-                setExternalEditProductId(prod.id);
+                if (navigateToTab('product_collection')) {
+                  setSelectedMonth(prod.month);
+                  setExternalEditProductId(prod.id);
+                }
               }}
               onCallPendingProduct={(prod) => {
-                setActiveTab('pending_product');
-                setExternalPendingProductId(prod.id);
+                if (navigateToTab('pending_product')) {
+                  setExternalPendingProductId(prod.id);
+                }
+              }}
+              onJumpToTaskRecord={(task) => {
+                if (navigateToTab('task_list')) {
+                  setExternalFocusTaskId(task.id);
+                }
               }}
             />
           )}
 
-          {activeTab === 'call_report' && (
+          {activeTab === 'call_report' && canAccessTab('call_report') && (
             <CallReportView
               callLogs={state.callLogs}
               phoneCalls={state.phoneCalls}
+              activeUser={activeUser}
+              roles={state.roles}
               canExport={can('export_excel')}
             />
           )}
 
-          {activeTab === 'google_sheet_api' && (
+          {activeTab === 'google_sheet_api' && canAccessTab('google_sheet_api') && (
             <GoogleSheetApiView
               connections={state.connections}
               onUpdateConnections={(next) =>
@@ -2075,13 +3163,15 @@ export default function App() {
                 tasks: state.tasks.length,
                 products: state.products.length,
                 callLogs: state.callLogs.length,
+                users: state.users.length,
               }}
               busyConnectionId={busyConnectionId}
               canSyncSheets={can('sync_sheets')}
+              serverEnvGasUrl={serverEnvGasUrl}
             />
           )}
 
-          {activeTab === 'settings' && (
+          {activeTab === 'settings' && canAccessTab('settings') && (
             <SettingsView
               initialSubTab={settingsInitialSubTab}
               categories={state.categories}
@@ -2089,6 +3179,7 @@ export default function App() {
               roles={state.roles}
               onUpdateRoles={(next) => {
                 setState((prev) => ({ ...prev, roles: next }));
+                autoSyncUsersAndRoles(state.users, next);
                 notifyToast(
                   'Updated Role Permissions',
                   `Role access rules updated by ${activeUser.name}`
@@ -2096,12 +3187,10 @@ export default function App() {
               }}
               users={state.users}
               activeUser={activeUser}
-              onUpdateUsers={(next) =>
-                setState((prev) => ({ ...prev, users: next }))
-              }
-              onSwitchUser={(userId) =>
-                setState((prev) => ({ ...prev, activeUserId: userId }))
-              }
+              onUpdateUsers={(next) => {
+                setState((prev) => ({ ...prev, users: next }));
+                autoSyncUsersAndRoles(next, state.roles);
+              }}
               monthLocks={state.monthLocks}
               onUpdateMonthLocks={(next) => {
                 setState((prev) => ({ ...prev, monthLocks: next }));
@@ -2117,9 +3206,18 @@ export default function App() {
                 setState((prev) => ({ ...prev, webPushEnabled: enabled }))
               }
               onTestWebPush={handleTestReminderWebPush}
+              canViewSettings={can('view_settings') || can('manage_categories')}
               canManageCategories={can('manage_categories')}
               canManageRoles={can('manage_roles')}
               canManageMonthLocks={can('manage_month_locks')}
+              canSyncCategories={
+                can('sync_sheets') &&
+                state.connections.some(
+                  (c) => c.target === 'unified' && isValidAppsScriptUrl(c.webAppUrl)
+                )
+              }
+              isSyncingCategories={busyConnectionId !== null}
+              onSyncCategories={() => void handleManualSyncCategories()}
             />
           )}
         </div>
@@ -2163,6 +3261,18 @@ export default function App() {
           </button>
         </div>
       )}
+      <ProfileCredentialsModal
+        isOpen={profileModalOpen}
+        onClose={() => setProfileModalOpen(false)}
+        activeUser={activeUser}
+        users={state.users}
+        onUpdateUsers={(next) => {
+          setState((prev) => ({ ...prev, users: next }));
+          autoSyncUsersAndRoles(next, state.roles);
+        }}
+        notifyToast={notifyToast}
+      />
+      <OfflineIndicator />
     </div>
   );
 }

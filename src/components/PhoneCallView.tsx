@@ -12,7 +12,6 @@ import {
   Megaphone,
   PackageCheck,
   PhoneCall,
-  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -39,13 +38,11 @@ import {
   createPhoneCallUploadTemplateWorkbook,
   createPhoneCallWorkbook,
   evaluateMarkDoneForReason,
-  findDuplicateUsername,
   findProductMatchesByUsername,
   formatBangladeshMobile,
   formatPortalDate,
   formatPortalDateTime,
   getMonthKeyFromDate,
-  getNextSerialNumber,
   getPhoneCallMonth,
   getProductEquipmentMicroStatus,
   getVisiblePhoneCallsForUser,
@@ -84,7 +81,6 @@ interface PhoneCallViewProps {
   onMarkDoneToTask: (id: string) => void;
   onMarkActiveOutside: (id: string) => void;
   onJumpToTaskList: () => void;
-  onAddCustomer: (record: PhoneCallRecord) => void;
   onBulkImport: (
     records: PhoneCallRecord[],
     skippedCount: number,
@@ -111,7 +107,6 @@ export const PhoneCallView: React.FC<PhoneCallViewProps> = ({
   onLogCall,
   onMarkDoneToTask,
   onMarkActiveOutside,
-  onAddCustomer,
   onBulkImport,
   onSyncSheets,
   onClearQueue,
@@ -149,33 +144,6 @@ export const PhoneCallView: React.FC<PhoneCallViewProps> = ({
 
   const [detailRecord, setDetailRecord] = useState<PhoneCallRecord | null>(null);
   const [clearModalOpen, setClearModalOpen] = useState(false);
-
-  const [addModalOpen, setAddModalOpen] = useState(false);
-  const [addError, setAddError] = useState('');
-  const [newCustomer, setNewCustomer] = useState({
-    custId: '',
-    username: '',
-    name: '',
-    packageName: categories.plans[0] ?? '',
-    balance: -850,
-    expDate: new Date().toISOString().slice(0, 10),
-    mobile: '',
-    status: 'Expired' as PhoneCallStatus,
-    flatLevel: '',
-    house: '',
-    road: '',
-    area: '',
-    district: 'Dhaka',
-    thana: '',
-    ip: '',
-    pop: '',
-    group: 'Residential',
-    netBill: 850,
-    vlanBox: '',
-    email: '',
-    billCycle: '',
-    remarks: '',
-  });
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -316,11 +284,6 @@ export const PhoneCallView: React.FC<PhoneCallViewProps> = ({
     return sortPhoneCallsByExpDate(matched);
   }, [monthScopedRecords, statusFilter, reasonFilter, search]);
 
-  const duplicateMatch = useMemo(
-    () => findDuplicateUsername(records, newCustomer.username),
-    [records, newCustomer.username]
-  );
-
   const openCallModal = (
     rec: PhoneCallRecord,
     promptMessage = '',
@@ -422,88 +385,6 @@ export const PhoneCallView: React.FC<PhoneCallViewProps> = ({
         doneCheck.allowed && callForm.markDoneToTask && !callModalRecord.doneForTask,
     });
     setCallModalRecord(null);
-  };
-
-  const handleCreateCustomer = (e: React.FormEvent) => {
-    e.preventDefault();
-    setAddError('');
-    if (!newCustomer.username.trim() || !newCustomer.name.trim() || !newCustomer.mobile.trim()) {
-      setAddError('Username, Name, and Mobile are required.');
-      return;
-    }
-    const existing = findDuplicateUsername(records, newCustomer.username);
-    if (existing) {
-      setAddError(
-        `Duplicate Username detected: "${existing.username}" already exists (SN #${existing.sn}, ${existing.name}, Status: ${existing.status}).`
-      );
-      return;
-    }
-
-    const nextSn = getNextSerialNumber(records);
-    const composedAddress = composeCustomerAddress({
-      flatLevel: newCustomer.flatLevel,
-      house: newCustomer.house,
-      road: newCustomer.road,
-      area: newCustomer.area,
-      thana: newCustomer.thana,
-      district: newCustomer.district,
-    });
-
-    const formattedExpDate = formatPortalDate(newCustomer.expDate);
-
-    const record: PhoneCallRecord = {
-      id: `call-${Date.now()}`,
-      sn: nextSn,
-      custId: newCustomer.custId.trim() || `CID-${10600 + nextSn}`,
-      username: newCustomer.username.trim(),
-      name: newCustomer.name.trim(),
-      packageName: newCustomer.packageName,
-      balance: Number(newCustomer.balance) || 0,
-      expDate: formattedExpDate,
-      month: getPhoneCallMonth({ expDate: formattedExpDate }),
-      lastLogout: '',
-      mobile: formatBangladeshMobile(newCustomer.mobile),
-      created: formatPortalDate(new Date()),
-      status: newCustomer.status,
-      flatLevel: newCustomer.flatLevel.trim(),
-      house: newCustomer.house.trim(),
-      road: newCustomer.road.trim(),
-      area: newCustomer.area.trim(),
-      ip: newCustomer.ip.trim(),
-      pop: newCustomer.pop.trim(),
-      group: newCustomer.group.trim(),
-      netBill: Number(newCustomer.netBill) || 0,
-      vlanBox: newCustomer.vlanBox.trim(),
-      nid: '',
-      email: newCustomer.email.trim(),
-      discount: 0,
-      billCycle: newCustomer.billCycle.trim(),
-      remarks: newCustomer.remarks.trim(),
-      dob: '',
-      usedMonths: 0,
-      district: newCustomer.district.trim(),
-      thana: newCustomer.thana.trim(),
-      address: composedAddress || 'Address not specified',
-      callBy: '',
-      firstCallRemarks: '',
-      secondCallRemarks: '',
-      reason: '',
-    };
-
-    onAddCustomer(record);
-    setAddModalOpen(false);
-    setNewCustomer((prev) => ({
-      ...prev,
-      custId: '',
-      username: '',
-      name: '',
-      mobile: '',
-      flatLevel: '',
-      house: '',
-      road: '',
-      area: '',
-      remarks: '',
-    }));
   };
 
   const handleExportExcel = () => {
@@ -707,19 +588,6 @@ export const PhoneCallView: React.FC<PhoneCallViewProps> = ({
             >
               <Download className="w-3.5 h-3.5" />
               Export Excel
-            </button>
-          )}
-          {canAddCustomer && (
-            <button
-              type="button"
-              onClick={() => {
-                setAddError('');
-                setAddModalOpen(true);
-              }}
-              className="px-4 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl shadow-sm transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              Add Customer
             </button>
           )}
         </div>
@@ -1871,298 +1739,6 @@ export const PhoneCallView: React.FC<PhoneCallViewProps> = ({
                 </button>
               </div>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Add Customer Modal with Live Duplicate Username Detection */}
-      {addModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Add Phone Call Customer"
-          className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-sm flex items-center justify-center p-4"
-        >
-          <div className="glass-popover w-full max-w-2xl max-h-[90vh] rounded-3xl overflow-hidden flex flex-col">
-            <div className="px-6 py-4 border-b border-slate-200/70 flex items-center justify-between">
-              <div>
-                <h2 className="font-display text-lg font-bold text-slate-900">
-                  Add Subscriber to Call Queue
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Duplicate Username is blocked automatically (same Cust ID with a unique Username is allowed)
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setAddModalOpen(false)}
-                aria-label="Close add customer dialog"
-                className="p-2 rounded-full text-slate-500 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form
-              onSubmit={handleCreateCustomer}
-              className="p-6 overflow-y-auto portal-scroll space-y-4"
-            >
-              {addError && (
-                <div
-                  role="alert"
-                  className="px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-medium text-rose-700"
-                >
-                  {addError}
-                </div>
-              )}
-
-              {duplicateMatch && (
-                <div
-                  role="alert"
-                  data-testid="duplicate-username-warning"
-                  className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-200 flex items-start gap-2.5 text-xs text-rose-800"
-                >
-                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                  <div>
-                    <p className="font-semibold">
-                      Duplicate Username Blocked: "{duplicateMatch.username}"
-                    </p>
-                    <p className="mt-0.5 text-rose-700">
-                      Already registered as SN #{duplicateMatch.sn} · {duplicateMatch.name} ·{' '}
-                      {duplicateMatch.status} · {duplicateMatch.mobile}
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Username * (Unique)
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={newCustomer.username}
-                    onChange={(e) =>
-                      setNewCustomer({ ...newCustomer, username: e.target.value })
-                    }
-                    placeholder="e.g. net_hasib09"
-                    className={`glass-input w-full px-3 py-2 text-xs rounded-xl font-mono ${
-                      duplicateMatch ? 'border-rose-400 bg-rose-50/40' : ''
-                    }`}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Cust ID (Shared ID Allowed)
-                  </label>
-                  <input
-                    type="text"
-                    value={newCustomer.custId}
-                    onChange={(e) =>
-                      setNewCustomer({ ...newCustomer, custId: e.target.value })
-                    }
-                    placeholder="e.g. 1250 or 5420"
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Status *
-                  </label>
-                  <select
-                    value={newCustomer.status}
-                    onChange={(e) =>
-                      setNewCustomer({
-                        ...newCustomer,
-                        status: e.target.value as PhoneCallStatus,
-                      })
-                    }
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
-                  >
-                    <option value="Expired">Expired</option>
-                    <option value="Lock">Lock</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Customer Name *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={newCustomer.name}
-                    onChange={(e) =>
-                      setNewCustomer({ ...newCustomer, name: e.target.value })
-                    }
-                    placeholder="Full name"
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Mobile *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={newCustomer.mobile}
-                    onChange={(e) =>
-                      setNewCustomer({ ...newCustomer, mobile: e.target.value })
-                    }
-                    placeholder="017XX-XXXXXX"
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Package
-                  </label>
-                  <select
-                    value={newCustomer.packageName}
-                    onChange={(e) =>
-                      setNewCustomer({
-                        ...newCustomer,
-                        packageName: e.target.value,
-                      })
-                    }
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
-                  >
-                    {categories.plans.map((p) => (
-                      <option key={p} value={p}>
-                        {p}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Balance
-                  </label>
-                  <input
-                    type="number"
-                    value={newCustomer.balance}
-                    onChange={(e) =>
-                      setNewCustomer({
-                        ...newCustomer,
-                        balance: Number(e.target.value),
-                      })
-                    }
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    EXP Date
-                  </label>
-                  <input
-                    type="date"
-                    value={toHtmlDateInputValue(newCustomer.expDate)}
-                    onChange={(e) =>
-                      setNewCustomer({ ...newCustomer, expDate: e.target.value })
-                    }
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    POP / VLAN Box
-                  </label>
-                  <input
-                    type="text"
-                    value={newCustomer.pop}
-                    onChange={(e) =>
-                      setNewCustomer({ ...newCustomer, pop: e.target.value })
-                    }
-                    placeholder="POP-Uttara-01"
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Flat/Level
-                  </label>
-                  <input
-                    type="text"
-                    value={newCustomer.flatLevel}
-                    onChange={(e) =>
-                      setNewCustomer({ ...newCustomer, flatLevel: e.target.value })
-                    }
-                    placeholder="4B"
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    House
-                  </label>
-                  <input
-                    type="text"
-                    value={newCustomer.house}
-                    onChange={(e) =>
-                      setNewCustomer({ ...newCustomer, house: e.target.value })
-                    }
-                    placeholder="14"
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Road
-                  </label>
-                  <input
-                    type="text"
-                    value={newCustomer.road}
-                    onChange={(e) =>
-                      setNewCustomer({ ...newCustomer, road: e.target.value })
-                    }
-                    placeholder="7"
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Area
-                  </label>
-                  <input
-                    type="text"
-                    value={newCustomer.area}
-                    onChange={(e) =>
-                      setNewCustomer({ ...newCustomer, area: e.target.value })
-                    }
-                    placeholder="Uttara Sector 7"
-                    className="glass-input w-full px-3 py-2 text-xs rounded-xl"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-slate-200/70 flex items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setAddModalOpen(false)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={Boolean(duplicateMatch)}
-                  className="px-5 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl shadow-sm disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  Add Subscriber
-                </button>
-              </div>
-            </form>
           </div>
         </div>
       )}

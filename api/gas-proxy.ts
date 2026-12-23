@@ -122,6 +122,15 @@ interface VercelLikeResponse {
   status: (code: number) => { json: (body: unknown) => void };
 }
 
+function getEnvGasUrl(): URL | null {
+  const raw =
+    process.env.APPS_SCRIPT_URL?.trim() ||
+    process.env.VITE_APPS_SCRIPT_URL?.trim() ||
+    '';
+  if (!raw) return null;
+  return validateInitialGasUrl(raw);
+}
+
 export default async function handler(
   req: VercelLikeRequest,
   res: VercelLikeResponse
@@ -131,6 +140,16 @@ export default async function handler(
     'no-store, no-cache, must-revalidate, proxy-revalidate'
   );
   res.setHeader('Pragma', 'no-cache');
+
+  if (req.method === 'GET') {
+    const envUrl = getEnvGasUrl();
+    res.status(200).json({
+      ok: true,
+      configured: Boolean(envUrl),
+      webAppUrl: envUrl ? envUrl.toString() : '',
+    });
+    return;
+  }
 
   if (req.method !== 'POST') {
     res.status(405).json({ ok: false, error: 'Method Not Allowed' });
@@ -150,19 +169,17 @@ export default async function handler(
   }
 
   const { url, method = 'POST', payload } = parsedBody;
-  if (typeof url !== 'string') {
-    res
-      .status(400)
-      .json({ ok: false, error: 'Missing Google Apps Script Web App URL.' });
-    return;
-  }
+  const rawUrl = typeof url === 'string' ? url.trim() : '';
+  const validUrl =
+    !rawUrl || rawUrl === '__ENV__'
+      ? getEnvGasUrl()
+      : validateInitialGasUrl(rawUrl) ?? getEnvGasUrl();
 
-  const validUrl = validateInitialGasUrl(url);
   if (!validUrl) {
     res.status(400).json({
       ok: false,
       error:
-        'Invalid URL. Only HTTPS Google Apps Script Web App URLs (https://script.google.com/macros/s/.../exec) are permitted.',
+        'Missing or invalid Google Apps Script Web App URL. Paste your https://script.google.com/macros/s/.../exec URL or set APPS_SCRIPT_URL in Vercel Environment Variables.',
     });
     return;
   }

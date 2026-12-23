@@ -109,9 +109,13 @@ export interface ProductCollectionRecord {
   openBy: string;
   updatedAt: string;
   // Workflow & month-lock ownership fields
+  custId?: string;
   taskId?: string;
   assignedUserId?: string;
   assignedUserName?: string;
+  assignedBy?: string;
+  assignedAt?: string;
+  taskAlertPending?: boolean;
   fromTaskAutoFilled?: boolean;
   // Branch office scoping
   officeId?: string;
@@ -125,6 +129,8 @@ export interface ProductCollectionRecord {
   pendingCallRemarks?: string;
   pendingLastCalledAt?: string;
   pendingFollowUpDate?: string;
+  // Manual Task List Product Recovery / Open reminder date
+  productRecoveryDate?: string;
 }
 
 export interface PhoneCallRecord {
@@ -227,6 +233,8 @@ export interface TaskItem {
   reasonForLeaving?: string;
   reconnectMonth?: MonthKey;
   reconnectCallDate?: string;
+  productRecoveryDate?: string;
+  isManualTask?: boolean;
 }
 
 export interface DuplicateResolutionPatch {
@@ -251,37 +259,125 @@ export interface MonthLockSetting {
 
 export type PermissionKey =
   | 'view_dashboard'
+  | 'view_phone_call'
+  | 'add_phone_customer'
+  | 'log_phone_call'
+  | 'view_task_list'
+  | 'add_task'
+  | 'manage_tasks'
+  | 'view_product_collection'
   | 'add_product'
   | 'edit_product'
-  | 'delete_product'
   | 'update_open_by'
-  | 'manage_pending_products'
-  | 'log_phone_call'
-  | 'add_phone_customer'
-  | 'manage_tasks'
-  | 'view_call_report'
   | 'manage_month_locks'
+  | 'view_pending_products'
+  | 'manage_pending_products'
+  | 'view_call_reminders'
+  | 'edit_call_reminders'
+  | 'view_call_report'
   | 'export_excel'
+  | 'sync_sheets'
+  | 'view_settings'
   | 'manage_categories'
-  | 'manage_roles'
-  | 'sync_sheets';
+  | 'manage_roles';
 
 export const ALL_PERMISSIONS: { key: PermissionKey; label: string; group: string }[] = [
-  { key: 'view_dashboard', label: 'View Dashboard Analytics', group: 'General' },
-  { key: 'log_phone_call', label: 'Log Calls & Mark Done to Task List', group: 'Phone Call' },
-  { key: 'add_phone_customer', label: 'Upload / Add Phone Call Customers', group: 'Phone Call' },
-  { key: 'manage_tasks', label: 'Assign Tasks & Send to Product Collection', group: 'Task List' },
-  { key: 'add_product', label: 'Create Product Collection Entries', group: 'Product Collection' },
-  { key: 'edit_product', label: 'Edit Product Collection Post-Plan Fields', group: 'Product Collection' },
-  { key: 'delete_product', label: 'Delete Product Collection Entry', group: 'Product Collection' },
-  { key: 'update_open_by', label: 'Update Open By & Equipment Status', group: 'Product Collection' },
-  { key: 'manage_pending_products', label: 'Pending Product Access (Call & Update Status)', group: 'Product Collection' },
+  { key: 'view_dashboard', label: 'View Dashboard Analytics', group: 'Dashboard' },
+  { key: 'view_phone_call', label: 'View Phone Call Page', group: 'Phone Call' },
+  { key: 'add_phone_customer', label: 'Upload Phone Call Billing Sheets', group: 'Phone Call' },
+  { key: 'log_phone_call', label: 'Edit / Log Calls & Mark Done', group: 'Phone Call' },
+  { key: 'view_task_list', label: 'View Task List Page', group: 'Task List' },
+  { key: 'add_task', label: 'Add Customer Manually to Task List', group: 'Task List' },
+  { key: 'manage_tasks', label: 'Edit / Assign Tasks to Collection', group: 'Task List' },
+  { key: 'view_product_collection', label: 'View Product Collection Sheets', group: 'Product Collection' },
+  { key: 'add_product', label: 'Add / Upload Product Collection Rows', group: 'Product Collection' },
+  { key: 'edit_product', label: 'Edit Product Collection Rows', group: 'Product Collection' },
+  { key: 'update_open_by', label: 'Quick Edit Open By & Equipment Status', group: 'Product Collection' },
   { key: 'manage_month_locks', label: 'Manage 1–31 Month Locks & Controllers', group: 'Product Collection' },
-  { key: 'view_call_report', label: 'View Monthly Call Reports', group: 'Reports' },
-  { key: 'export_excel', label: 'Export Excel Workbooks', group: 'Reports' },
-  { key: 'manage_categories', label: 'Edit & Manage Dropdown Categories', group: 'Settings' },
-  { key: 'manage_roles', label: 'User Control, Roles & Permissions', group: 'Settings' },
-  { key: 'sync_sheets', label: 'Sync Google Apps Script APIs', group: 'Integrations' },
+  { key: 'view_pending_products', label: 'View Pending Product Page', group: 'Pending Product' },
+  { key: 'manage_pending_products', label: 'Edit / Call & Update Pending Product', group: 'Pending Product' },
+  { key: 'view_call_reminders', label: 'View Call Reminders Page', group: 'Call Reminders' },
+  { key: 'edit_call_reminders', label: 'Edit / Complete Reminder Calls', group: 'Call Reminders' },
+  { key: 'view_call_report', label: 'View Monthly Call Report', group: 'Call Report' },
+  { key: 'export_excel', label: 'Export Excel Workbooks', group: 'Call Report' },
+  { key: 'sync_sheets', label: 'View & Sync Google Sheet API', group: 'Google Sheet API' },
+  { key: 'view_settings', label: 'View Settings Options', group: 'Settings' },
+  { key: 'manage_categories', label: 'Edit Dropdown Categories & Reason Rules', group: 'Settings' },
+  { key: 'manage_roles', label: 'Edit User Control & Role Permissions', group: 'Settings' },
+];
+
+export interface PagePermissionRow {
+  pageId: NavTab;
+  pageLabel: string;
+  viewKey?: PermissionKey;
+  addKey?: PermissionKey;
+  editKey?: PermissionKey;
+  extraKeys?: { key: PermissionKey; label: string }[];
+  note?: string;
+}
+
+export const PAGE_PERMISSION_MATRIX: PagePermissionRow[] = [
+  {
+    pageId: 'dashboard',
+    pageLabel: 'Dashboard',
+    viewKey: 'view_dashboard',
+  },
+  {
+    pageId: 'phone_call',
+    pageLabel: 'Phone Call',
+    viewKey: 'view_phone_call',
+    addKey: 'add_phone_customer',
+    editKey: 'log_phone_call',
+  },
+  {
+    pageId: 'task_list',
+    pageLabel: 'Task List',
+    viewKey: 'view_task_list',
+    addKey: 'add_task',
+    editKey: 'manage_tasks',
+  },
+  {
+    pageId: 'product_collection',
+    pageLabel: 'Product Collection',
+    viewKey: 'view_product_collection',
+    addKey: 'add_product',
+    editKey: 'edit_product',
+    extraKeys: [
+      { key: 'update_open_by', label: 'Open By / Status' },
+      { key: 'manage_month_locks', label: '1–31 Locks' },
+    ],
+    note: 'Delete permanently disabled for all roles',
+  },
+  {
+    pageId: 'pending_product',
+    pageLabel: 'Pending Product',
+    viewKey: 'view_pending_products',
+    editKey: 'manage_pending_products',
+  },
+  {
+    pageId: 'call_reminders',
+    pageLabel: 'Call Reminders',
+    viewKey: 'view_call_reminders',
+    editKey: 'edit_call_reminders',
+  },
+  {
+    pageId: 'call_report',
+    pageLabel: 'Call Report',
+    viewKey: 'view_call_report',
+    extraKeys: [{ key: 'export_excel', label: 'Export Excel' }],
+  },
+  {
+    pageId: 'google_sheet_api',
+    pageLabel: 'Google Sheet API',
+    viewKey: 'sync_sheets',
+  },
+  {
+    pageId: 'settings',
+    pageLabel: 'Settings',
+    viewKey: 'view_settings',
+    editKey: 'manage_categories',
+    extraKeys: [{ key: 'manage_roles', label: 'Users & Roles' }],
+  },
 ];
 
 export interface RoleDefinition {
@@ -311,6 +407,24 @@ export interface UserAccount {
   active: boolean;
   customPermissions?: PermissionKey[];
   assignedOfficeId?: string;
+  passwordHash?: string;
+}
+
+export interface TaskAssignmentMessage {
+  id: string;
+  recipientUserId: string;
+  recipientUserName: string;
+  assignedBy: string;
+  customerName: string;
+  custId: string;
+  username: string;
+  reason: string;
+  targetMonth: MonthKey;
+  plan: string;
+  mobileNumber: string;
+  productId: string;
+  createdAt: string;
+  read: boolean;
 }
 
 export type ReasonDoneRule = 'allow_anytime' | 'require_second_call' | 'block_done';

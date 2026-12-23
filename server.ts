@@ -2,6 +2,16 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
+import {
+  buildSessionCookieHeader,
+  hashPassword,
+  isRequestHttps,
+  parseCookieHeader,
+  SESSION_COOKIE_NAME,
+  signSessionToken,
+  verifyPassword,
+  verifySessionToken,
+} from './api/_authCore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -101,6 +111,7 @@ async function fetchGoogleAppsScript(
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
   app.use('/api', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -112,17 +123,170 @@ async function startServer() {
     res.json({ ok: true, service: 'fiberflow-portal' });
   });
 
-  app.post('/api/gas-proxy', async (req, res) => {
-    const { url, method = 'POST', payload } = req.body ?? {};
-    if (typeof url !== 'string') {
-      res.status(400).json({ ok: false, error: 'Missing Google Apps Script Web App URL.' });
+  app.get('/api/auth', (req, res) => {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const session = verifySessionToken(cookies[SESSION_COOKIE_NAME]);
+    if (!session) {
+      res.json({ ok: true, authenticated: false, session: null });
       return;
     }
-    const validUrl = validateInitialGasUrl(url);
+    res.json({
+      ok: true,
+      authenticated: true,
+      session: {
+        userId: session.userId,
+        email: session.email,
+        roleId: session.roleId,
+        exp: session.exp,
+      },
+    });
+  });
+
+  app.post('/api/auth', (req, res) => {
+    const isHttps = isRequestHttps({
+      secure: req.secure,
+      headers: req.headers,
+    });
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const action = String(body.action ?? '').trim();
+
+    if (action === 'logout') {
+      res.setHeader('Set-Cookie', buildSessionCookieHeader('', isHttps, true));
+      res.json({ ok: true, authenticated: false });
+      return;
+    }
+
+    if (action === 'hash-password') {
+      const password = typeof body.password === 'string' ? body.password : '';
+      if (password.length < 6) {
+        res.status(400).json({ ok: false, error: 'Password must be at least 6 characters long.' });
+        return;
+      }
+      res.json({ ok: true, passwordHash: hashPassword(password) });
+      return;
+    }
+
+    const userObj =
+      body.user && typeof body.user === 'object'
+        ? (body.user as Record<string, unknown>)
+        : null;
+    if (!userObj || typeof userObj.id !== 'string' || typeof userObj.email !== 'string') {
+      res.status(400).json({ ok: false, error: 'Valid user account payload is required.' });
+      return;
+    }
+
+    const password = typeof body.password === 'string' ? body.password : '';
+    const storedHash = typeof userObj.passwordHash === 'string' ? userObj.passwordHash : '';
+
+    if (action === 'set-password') {
+      if (storedHash) {
+        res.status(409).json({
+          ok: false,
+          error: 'Password is already configured for this account. Please sign in normally.',
+        });
+        return;
+      }
+      if (password.length < 6) {
+        res.status(400).json({ ok: false, error: 'Please choose a password with at least 6 characters.' });
+        return;
+      }
+      const newHash = hashPassword(password);
+      const token = signSessionToken({
+        id: String(userObj.id),
+        email: String(userObj.email),
+        roleId: String(userObj.roleId ?? ''),
+      });
+      if (!token) {
+        res.status(503).json({
+          ok: false,
+          error: 'Server SESSION_SECRET is not configured.',
+        });
+        return;
+      }
+      res.setHeader('Set-Cookie', buildSessionCookieHeader(token, isHttps, false));
+      res.json({
+        ok: true,
+        authenticated: true,
+        passwordHash: newHash,
+        session: {
+          userId: String(userObj.id),
+          email: String(userObj.email),
+          roleId: String(userObj.roleId ?? ''),
+        },
+      });
+      return;
+    }
+
+    if (action === 'login') {
+      if (!storedHash) {
+        res.status(400).json({
+          ok: false,
+          error: 'No password has been set for this account yet. Create a password first.',
+        });
+        return;
+      }
+      if (!verifyPassword(password, storedHash)) {
+        res.status(401).json({ ok: false, error: 'Invalid email or password.' });
+        return;
+      }
+      const token = signSessionToken({
+        id: String(userObj.id),
+        email: String(userObj.email),
+        roleId: String(userObj.roleId ?? ''),
+      });
+      if (!token) {
+        res.status(503).json({
+          ok: false,
+          error: 'Server SESSION_SECRET is not configured.',
+        });
+        return;
+      }
+      res.setHeader('Set-Cookie', buildSessionCookieHeader(token, isHttps, false));
+      res.json({
+        ok: true,
+        authenticated: true,
+        session: {
+          userId: String(userObj.id),
+          email: String(userObj.email),
+          roleId: String(userObj.roleId ?? ''),
+        },
+      });
+      return;
+    }
+
+    res.status(400).json({ ok: false, error: 'Unsupported auth action.' });
+  });
+
+  const getEnvGasUrl = (): URL | null => {
+    const raw =
+      process.env.APPS_SCRIPT_URL?.trim() ||
+      process.env.VITE_APPS_SCRIPT_URL?.trim() ||
+      '';
+    if (!raw) return null;
+    return validateInitialGasUrl(raw);
+  };
+
+  app.get('/api/gas-proxy', (_req, res) => {
+    const envUrl = getEnvGasUrl();
+    res.json({
+      ok: true,
+      configured: Boolean(envUrl),
+      webAppUrl: envUrl ? envUrl.toString() : '',
+    });
+  });
+
+  app.post('/api/gas-proxy', async (req, res) => {
+    const { url, method = 'POST', payload } = req.body ?? {};
+    const rawUrl = typeof url === 'string' ? url.trim() : '';
+    const validUrl =
+      !rawUrl || rawUrl === '__ENV__'
+        ? getEnvGasUrl()
+        : validateInitialGasUrl(rawUrl) ?? getEnvGasUrl();
     if (!validUrl) {
       res.status(400).json({
         ok: false,
-        error: 'Invalid URL. Only HTTPS Google Apps Script Web App URLs (https://script.google.com/macros/s/.../exec) are permitted.',
+        error:
+          'Missing or invalid Google Apps Script Web App URL. Paste your https://script.google.com/macros/s/.../exec URL or set APPS_SCRIPT_URL in environment variables.',
       });
       return;
     }
