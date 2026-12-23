@@ -68,6 +68,13 @@ interface SettingsViewProps {
   canSyncCategories?: boolean;
   isSyncingCategories?: boolean;
   onSyncCategories?: () => void;
+  usersSyncStatus?: 'connected' | 'error' | 'unconfigured';
+  usersSyncMessage?: string;
+  usersSyncLastAt?: string;
+  usersSyncConfigured?: boolean;
+  isSyncingUsers?: boolean;
+  onSyncUsers?: () => void;
+  onOpenGoogleSheetApi?: () => void;
 }
 
 const CATEGORY_SECTIONS: {
@@ -137,6 +144,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   canSyncCategories = false,
   isSyncingCategories = false,
   onSyncCategories,
+  usersSyncStatus = 'unconfigured',
+  usersSyncMessage,
+  usersSyncLastAt,
+  usersSyncConfigured = false,
+  isSyncingUsers = false,
+  onSyncUsers,
+  onOpenGoogleSheetApi,
 }) => {
   const [subTab, setSubTab] = useState<SettingsTab>(initialSubTab ?? 'categories');
   const [categoryInputs, setCategoryInputs] = useState<Record<string, string>>({});
@@ -297,6 +311,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newUserPassword, setNewUserPassword] = useState('');
   const [addingUserBusy, setAddingUserBusy] = useState(false);
   const [userFormError, setUserFormError] = useState('');
+  const [userFormSuccess, setUserFormSuccess] = useState('');
 
   const handleAddCategoryOption = (key: ArrayCategoryKey) => {
     const val = (categoryInputs[key] ?? '').trim();
@@ -558,6 +573,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setUserFormError('');
+    setUserFormSuccess('');
     const cleanName = newUserName.trim();
     const cleanEmail = newUserEmail.trim();
     if (!cleanName || !cleanEmail) {
@@ -592,12 +608,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       id: `usr-${Date.now()}`,
       name: cleanName,
       email: cleanEmail,
-      roleId: newUserRoleId || roles[0]?.id || '',
+      roleId: newUserRoleId || roles[0]?.id || 'role-call-agent',
       department: newUserDept.trim() || 'Operations',
       active: true,
       ...(passwordHash ? { passwordHash } : {}),
     };
     onUpdateUsers([...users, user]);
+    setUserFormSuccess(
+      usersSyncConfigured
+        ? `Added "${cleanName}" (${cleanEmail}) — syncing to Google Sheet...`
+        : `Added "${cleanName}" (${cleanEmail}) locally only — connect Google Sheet URL to sync.`
+    );
     setNewUserName('');
     setNewUserEmail('');
     setNewUserDept('');
@@ -1463,7 +1484,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           {/* User Control — Staff Accounts, Credentials & Per-User Overrides */}
           <section className="glass-panel rounded-2xl p-5 sm:p-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-4">
               <div>
                 <h2 className="font-display text-base font-bold text-slate-900">
                   User Control &amp; Login Accounts
@@ -1472,6 +1493,65 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Add, edit, activate/deactivate staff accounts, assign roles, reset passwords, or set custom per-user overrides
                 </p>
               </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {usersSyncConfigured && onSyncUsers && (
+                  <button
+                    type="button"
+                    disabled={isSyncingUsers}
+                    onClick={onSyncUsers}
+                    className="px-3.5 py-2 text-xs font-semibold text-white bg-[#0071e3] hover:bg-[#0062c4] rounded-xl inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-55 whitespace-nowrap"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isSyncingUsers ? 'animate-spin' : ''}`}
+                    />
+                    {isSyncingUsers ? 'Syncing...' : 'Sync Users to Sheet'}
+                  </button>
+                )}
+                {!usersSyncConfigured && onOpenGoogleSheetApi && (
+                  <button
+                    type="button"
+                    onClick={onOpenGoogleSheetApi}
+                    className="px-3.5 py-2 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl cursor-pointer whitespace-nowrap"
+                  >
+                    Connect Google Sheet
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div
+              className={`mb-4 px-3.5 py-2.5 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                !usersSyncConfigured
+                  ? 'bg-amber-50/80 border-amber-200 text-amber-800'
+                  : usersSyncStatus === 'error'
+                  ? 'bg-rose-50/90 border-rose-200 text-rose-700'
+                  : usersSyncStatus === 'connected'
+                  ? 'bg-emerald-50/80 border-emerald-200 text-emerald-800'
+                  : 'bg-slate-50 border-slate-200 text-slate-600'
+              }`}
+            >
+              <div className="min-w-0">
+                <strong className="font-semibold">
+                  {!usersSyncConfigured
+                    ? 'Google Sheet Not Connected:'
+                    : usersSyncStatus === 'error'
+                    ? 'Google Sheet Sync Error:'
+                    : usersSyncStatus === 'connected'
+                    ? 'Google Sheet Live:'
+                    : 'Google Sheet Pending:'}
+                </strong>{' '}
+                <span>
+                  {usersSyncMessage ||
+                    (!usersSyncConfigured
+                      ? 'Go to Google Sheet API and paste your Web App /exec URL so new users sync automatically.'
+                      : 'Ready to sync Users & Roles.')}
+                </span>
+              </div>
+              {usersSyncLastAt && (
+                <span className="font-mono text-[11px] opacity-80 shrink-0">
+                  Last sync: {new Date(usersSyncLastAt).toLocaleTimeString()}
+                </span>
+              )}
             </div>
 
             <div className="overflow-x-auto portal-scroll">
@@ -1479,7 +1559,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <thead>
                   <tr className="border-b border-slate-200/70 text-[11px] font-semibold text-slate-500">
                     <th className="py-2.5 px-3">Name</th>
-                    <th className="py-2.5 px-3">Email</th>
+                    <th className="py-2.5 px-3">Username / Email</th>
                     <th className="py-2.5 px-3">Department</th>
                     <th className="py-2.5 px-3">Assigned Role</th>
                     <th className="py-2.5 px-3">Permissions</th>
@@ -1737,6 +1817,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="px-3.5 py-2 rounded-xl bg-rose-50 border border-rose-200 text-xs font-medium text-rose-700"
                   >
                     {userFormError}
+                  </div>
+                )}
+                {userFormSuccess && (
+                  <div
+                    role="status"
+                    className="px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-700 flex items-center gap-2"
+                  >
+                    <Check className="w-3.5 h-3.5 shrink-0" />
+                    {userFormSuccess}
                   </div>
                 )}
                 <form

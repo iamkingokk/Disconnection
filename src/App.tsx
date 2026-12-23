@@ -2378,7 +2378,11 @@ export default function App() {
       nextRoles: RoleDefinition[],
       connectionsOverride?: AppsScriptConnection[]
     ) => {
-      const conns = connectionsOverride ?? state.connections;
+      const conns = (connectionsOverride ?? state.connections).map((c) =>
+        !c.webAppUrl?.trim() && serverEnvGasUrl
+          ? { ...c, webAppUrl: serverEnvGasUrl }
+          : c
+      );
       const targets = conns.filter(
         (c) =>
           c.autoSync &&
@@ -2414,15 +2418,55 @@ export default function App() {
         })();
       });
     },
-    [state.connections, notifyToast]
+    [state.connections, serverEnvGasUrl, notifyToast]
   );
+
+  const handleManualSyncUsers = async () => {
+    const unifiedConns = state.connections
+      .map((c) =>
+        !c.webAppUrl?.trim() && serverEnvGasUrl
+          ? { ...c, webAppUrl: serverEnvGasUrl }
+          : c
+      )
+      .filter((c) => c.target === 'unified' && isValidAppsScriptUrl(c.webAppUrl));
+    if (unifiedConns.length === 0) {
+      navigateToTab(
+        'google_sheet_api',
+        'Paste your Google Sheet Web App URL first to sync Users & Roles.'
+      );
+      return;
+    }
+    for (const conn of unifiedConns) {
+      setBusyConnectionId(conn.id);
+      const res = await syncUsersAndRolesToSheet(conn, state.users, state.roles);
+      updateConnectionStatus(conn.id, {
+        status: res.ok ? 'connected' : 'error',
+        lastSyncedAt: res.ok ? new Date().toISOString() : conn.lastSyncedAt,
+        lastMessage: res.ok
+          ? res.message ||
+            `Synced ${state.users.length} Users & ${state.roles.length} Roles to Google Sheet.`
+          : res.error || 'Failed to sync Users & Roles to Google Sheet.',
+      });
+      notifyToast(
+        res.ok ? 'Users Synced to Google Sheet' : 'Users Sync Failed',
+        res.ok
+          ? res.message || `${state.users.length} Users & ${state.roles.length} Roles synced.`
+          : res.error || 'Check your Apps Script deployment URL and permissions.'
+      );
+      setBusyConnectionId(null);
+    }
+  };
 
   const autoSyncCategories = useCallback(
     (
       nextCategories: SystemCategories,
       connectionsOverride?: AppsScriptConnection[]
     ) => {
-      const conns = connectionsOverride ?? state.connections;
+      const conns = (connectionsOverride ?? state.connections).map((c) =>
+        !c.webAppUrl?.trim() && serverEnvGasUrl
+          ? { ...c, webAppUrl: serverEnvGasUrl }
+          : c
+      );
       const targets = conns.filter(
         (c) =>
           c.autoSync &&
@@ -2449,7 +2493,7 @@ export default function App() {
         })();
       });
     },
-    [state.connections, notifyToast]
+    [state.connections, serverEnvGasUrl, notifyToast]
   );
 
   const handleManualSyncCategories = async () => {
@@ -2582,12 +2626,18 @@ export default function App() {
         ),
       }));
 
-      const unifiedConns = state.connections.filter(
-        (c) =>
-          c.autoSync &&
-          c.target === 'unified' &&
-          isValidAppsScriptUrl(c.webAppUrl)
-      );
+      const unifiedConns = state.connections
+        .map((c) =>
+          !c.webAppUrl?.trim() && serverEnvGasUrl
+            ? { ...c, webAppUrl: serverEnvGasUrl }
+            : c
+        )
+        .filter(
+          (c) =>
+            c.autoSync &&
+            c.target === 'unified' &&
+            isValidAppsScriptUrl(c.webAppUrl)
+        );
 
       let syncedOk = false;
       for (const conn of unifiedConns) {
@@ -3344,6 +3394,17 @@ export default function App() {
               }
               isSyncingCategories={busyConnectionId !== null}
               onSyncCategories={() => void handleManualSyncCategories()}
+              usersSyncStatus={state.connections[0]?.status ?? 'unconfigured'}
+              usersSyncMessage={state.connections[0]?.lastMessage}
+              usersSyncLastAt={state.connections[0]?.lastSyncedAt}
+              usersSyncConfigured={Boolean(
+                isValidAppsScriptUrl(
+                  state.connections[0]?.webAppUrl?.trim() || serverEnvGasUrl
+                )
+              )}
+              isSyncingUsers={busyConnectionId !== null}
+              onSyncUsers={() => void handleManualSyncUsers()}
+              onOpenGoogleSheetApi={() => navigateToTab('google_sheet_api')}
             />
           )}
         </div>

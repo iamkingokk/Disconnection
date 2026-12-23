@@ -741,6 +741,12 @@ function ensureUsersSheet(ss) {
   return sheet;
 }
 
+function flushSheetChanges_() {
+  if (typeof SpreadsheetApp !== 'undefined' && typeof SpreadsheetApp.flush === 'function') {
+    SpreadsheetApp.flush();
+  }
+}
+
 function syncRolesSheet_(ss, roles) {
   const sheet = ensureRolesSheet(ss);
   if (sheet.getLastRow() > 1) {
@@ -756,6 +762,7 @@ function syncRolesSheet_(ss, roles) {
     ];
   });
   sheet.getRange(2, 1, matrix.length, ROLE_HEADERS.length).setValues(matrix);
+  flushSheetChanges_();
 }
 
 function ensureSettingsSheet(ss) {
@@ -813,6 +820,7 @@ function syncSettingsSheet_(ss, categories) {
     sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.max(sheet.getLastColumn(), SETTINGS_HEADERS.length)).clearContent();
   }
   sheet.getRange(2, 1, rows.length, SETTINGS_HEADERS.length).setValues(rows);
+  flushSheetChanges_();
 }
 
 const FIXED_ADMIN_USER = {
@@ -853,6 +861,7 @@ function ensureFixedAdminRow_(ss) {
   const writeRow = foundRow > 0 ? foundRow : Math.max(sheet.getLastRow() + 1, 2);
   formatTextColumnsInSheet_(sheet, writeRow, 1, [3, 9]);
   sheet.getRange(writeRow, 1, 1, USER_HEADERS.length).setValues([fixedRowValues]);
+  flushSheetChanges_();
   return writeRow;
 }
 
@@ -925,6 +934,7 @@ function syncUsersSheet_(ss, users, roles) {
     formatTextColumnsInSheet_(sheet, adminRow, 1, [9]);
     sheet.getRange(adminRow, 9).setValue(existingAdminHash);
   }
+  flushSheetChanges_();
 }
 
 function upsertSingleUserRow_(ss, u, roles) {
@@ -985,6 +995,7 @@ function upsertSingleUserRow_(ss, u, roles) {
   const writeRow = foundRow > 0 ? foundRow : sheet.getLastRow() + 1;
   formatTextColumnsInSheet_(sheet, writeRow, 1, [3, 9]);
   sheet.getRange(writeRow, 1, 1, USER_HEADERS.length).setValues([rowValues]);
+  flushSheetChanges_();
 }
 
 function setupAllTabs() {
